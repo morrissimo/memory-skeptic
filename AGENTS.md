@@ -8,7 +8,7 @@ Most changes here are made by Claude agents under the rubric below. A human main
 1. **Designer** (a subagent): writes the design for a slice of work.
 2. **Design reviewer** (a separate subagent): validates the design. At most 2 review rounds; anything left over goes to the maintainer, not to an issue.
 3. **Builder** (a subagent): implements the approved design, always in its own git worktree, never in a checkout that a live install points at. It pushes a branch and opens a draft PR.
-4. **Code reviewer** (a fresh subagent): reviews the pushed branch for doneness as well as correctness, security and elegance. Its review must include doneness evidence: tests it ran itself, and each design item mapped to the code that does it.
+4. **Code reviewer** (a fresh subagent): reviews the pushed branch for doneness as well as correctness, security, elegance and documentation. Documentation covers docs the change adds or edits, and existing docs that the change makes out of date (for example a README section describing behaviour the change altered). Its review must include doneness evidence: tests it ran itself, and each design item mapped to the code that does it.
 5. **Fixes:** the same builder applies the review's fixes. At most 2 build → review → fix cycles; findings left after that are filed as issues labelled `agent-filed` and `from-review`.
 6. **Merge:** the orchestrator may merge a PR it judges acceptable, and passes anything doubtful to the maintainer.
 
