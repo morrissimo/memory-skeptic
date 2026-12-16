@@ -2,8 +2,6 @@
 
 A cheap skeptic for Claude Code's memory: a hook that checks every memory write for overclaims, contradictions and stale facts, and wakes Claude to fix them.
 
-> **Status: early.** This started as one person's personal hook (December 2026) and is being packaged for general use. It works day to day on macOS. Expect rough edges: the checker prompt still names its original user, setup is manual, and Windows isn't supported yet. Packaging is the next milestone; see [Roadmap](#roadmap).
-
 ## What it does
 
 Claude Code's auto-memory writes notes that outlive the conversation that produced them. A note that claims more than the conversation supports ("the user always wants X" from one remark), contradicts another note, or never makes it into the `MEMORY.md` index quietly misleads every future session. Claude is a poor judge of its own overclaims, because it wrote them.
@@ -24,7 +22,9 @@ It is silent unless something is wrong. In the main session it runs in the backg
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
 - The `claude` CLI, logged in. Haiku runs through `claude -p` on your existing Claude subscription, so no API key is needed. Each check is one short Haiku call, and only on turns that wrote memory.
 
-## Setup (manual for now)
+The checker prompt currently refers to the user as "Robert".
+
+## Setup
 
 1. Clone this repo and symlink the hook into place:
 
@@ -66,18 +66,6 @@ uv run pytest
 ```
 
 The tests never call the real `claude` CLI; the Haiku call is replaced with a fake.
-
-Design history lives in `docs/specs/`, and a survey of similar tools in `docs/research/`.
-
-## Roadmap
-
-1. **Packaging:** install per user, per project, per session or as a Claude Code plugin, with sensible defaults and documented overrides; a configurable user name in the prompt; a per-session off switch.
-2. **Verdicts:** split findings into `wrong` and `unverified`, so a claim the conversation merely doesn't prove reads differently from one it contradicts.
-3. **Evidence pointers:** let memories cite where a claim came from, and have the checker verify the citation. Design: `docs/specs/2026-12-16-memory-evidence-design.md`.
-
-## How this repo is built
-
-Most changes are designed, built and reviewed by Claude agents working under a written rubric, with a human approving designs and steering the rubric. See [AGENTS.md](AGENTS.md). Agent-written comments, reviews and issues say so.
 
 ## License
 

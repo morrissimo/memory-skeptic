@@ -4,3 +4,5 @@ __pycache__/
 tmp/
 .superpowers/
 .worktrees/
+# Local-only design notes; add files here deliberately with `git add -f`.
+/docs/
