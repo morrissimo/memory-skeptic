@@ -1,0 +1,234 @@
+"""Tests for the memory_check hook entrypoint."""
+
+import io
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from memory_check import MAX_ROUNDS, main, resolve_transcript
+
+REPO = Path(__file__).resolve().parent.parent
+HOOK = REPO / "hooks" / "memory_check.py"
+ISSUE = '{"issues": [{"file": "m.md", "category": "overclaim", "problem": "said once", "suggestion": "soften"}]}'
+CLEAN = '{"issues": []}'
+
+
+class FakeRunner:
+    """Stands in for run_haiku: records prompts, returns a canned reply or raises."""
+
+    def __init__(self, reply: str = CLEAN, exc: Exception | None = None) -> None:
+        """Set the canned reply or exception."""
+        self.reply, self.exc, self.prompts = reply, exc, []
+
+    def __call__(self, prompt: str, cwd: Path) -> str:
+        """Record the prompt, then reply or raise."""
+        self.prompts.append(prompt)
+        if self.exc:
+            raise self.exc
+        return self.reply
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> dict[str, str]:
+    """Env overrides pointing the hook at temp dirs."""
+    return {
+        "CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp_path / "projects"),
+        "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "state"),
+    }
+
+
+def write_transcript(path: Path, prompt_uuid: str, written: list[Path]) -> None:
+    """Write a transcript: one prompt, then a Write tool_use per path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recs = [{"type": "user", "uuid": prompt_uuid, "message": {"content": "please remember I like tabs"}}]
+    for p in written:
+        recs.append(
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": str(p)}}]},
+            }
+        )
+    path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+
+
+def memory_file(tmp_path: Path, name: str = "m.md", body: str = "Robert always wants tabs") -> Path:
+    """Create a memory file, properly indexed in MEMORY.md, under the temp projects root."""
+    mem = tmp_path / "projects" / "proj" / "memory"
+    mem.mkdir(parents=True, exist_ok=True)
+    f = mem / name
+    f.write_text(body)
+    (mem / "MEMORY.md").write_text(f"- [M]({name}) — test\n")
+    return f
+
+
+def run(hook_input: dict, env: dict[str, str], runner: FakeRunner) -> tuple[int, str, str]:
+    """Run main with the given input; return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    code = main(io.StringIO(json.dumps(hook_input)), out, env, 1_000_000.0, runner, stderr=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def stop_input(transcript: Path) -> dict:
+    """A Stop hook input."""
+    return {"session_id": "s1", "transcript_path": str(transcript), "hook_event_name": "Stop", "stop_hook_active": False}
+
+
+def log_text(env: dict[str, str]) -> str:
+    """Contents of the hook log, or empty."""
+    f = Path(env["CC_MEMORY_CHECK_STATE_DIR"]) / "memory_check.log"
+    return f.read_text() if f.exists() else ""
+
+
+def test_child_env_guard_silent(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_CHILD": "1"}, runner) == (0, "", "")
+    assert runner.prompts == []
+
+
+def test_no_memory_writes_silent_and_runner_not_called(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [tmp_path / "not-memory.md"])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert log_text(env) == ""
+
+
+def test_clean_findings_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), env, runner) == (0, "", "")
+    assert "Robert always wants tabs" in runner.prompts[0]
+    assert "please remember I like tabs" in runner.prompts[0]
+    assert "\tclean" in log_text(env)
+
+
+def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    code, out, err = run(stop_input(t), env, FakeRunner(ISSUE))
+    # asyncRewake: exit 2 wakes Claude with stderr; stdout stays empty.
+    assert (code, out) == (2, "")
+    assert "round 1/5" in err and "said once" in err
+    assert "issues:1" in log_text(env)
+    # Second round carries previous findings into the prompt.
+    runner = FakeRunner(ISSUE)
+    _, _, err2 = run(stop_input(t), env, runner)
+    assert "round 2/5" in err2
+    assert "PREVIOUS FINDINGS" in runner.prompts[0]
+
+
+def test_cap_reached_silent_after_five_blocks(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    for _ in range(MAX_ROUNDS):
+        code, _, err = run(stop_input(t), env, FakeRunner(ISSUE))
+        assert code == 2 and "memory check" in err
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert "cap reached" in log_text(env)
+
+
+def test_new_prompt_resets_rounds(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    m = memory_file(tmp_path)
+    write_transcript(t, "p1", [m])
+    for _ in range(MAX_ROUNDS):
+        run(stop_input(t), env, FakeRunner(ISSUE))
+    write_transcript(t, "p2", [m])
+    _, _, err = run(stop_input(t), env, FakeRunner(ISSUE))
+    assert "round 1/5" in err
+
+
+def test_runner_exception_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    assert run(stop_input(t), env, FakeRunner(exc=subprocess.TimeoutExpired("claude", 90))) == (0, "", "")
+    assert "error:TimeoutExpired" in log_text(env)
+
+
+def test_unparseable_output_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    assert run(stop_input(t), env, FakeRunner("I think it's fine!")) == (0, "", "")
+    assert "unparseable" in log_text(env)
+
+
+def test_bad_stdin_silent(env: dict[str, str]) -> None:
+    out = io.StringIO()
+    assert main(io.StringIO("not json"), out, env, 0.0, FakeRunner(ISSUE)) == 0
+    assert out.getvalue() == ""
+
+
+def test_subagent_uses_agent_transcript_path(tmp_path: Path) -> None:
+    hook_input = {
+        "hook_event_name": "SubagentStop",
+        "session_id": "s1",
+        "transcript_path": str(tmp_path / "s1.jsonl"),
+        "agent_id": "a9",
+        "agent_transcript_path": str(tmp_path / "elsewhere.jsonl"),
+    }
+    assert resolve_transcript(hook_input) == (tmp_path / "elsewhere.jsonl", "a9")
+
+
+def test_subagent_fallback_path_layout(tmp_path: Path) -> None:
+    hook_input = {
+        "hook_event_name": "SubagentStop",
+        "session_id": "s1",
+        "transcript_path": str(tmp_path / "s1.jsonl"),
+        "agent_id": "a9",
+    }
+    assert resolve_transcript(hook_input) == (tmp_path / "s1" / "subagents" / "agent-a9.jsonl", "a9")
+
+
+def test_main_stop_resolves_main_transcript(tmp_path: Path) -> None:
+    assert resolve_transcript({"hook_event_name": "Stop", "transcript_path": str(tmp_path / "t.jsonl")}) == (
+        tmp_path / "t.jsonl",
+        None,
+    )
+
+
+def test_subagent_reason_mentions_final_report(tmp_path: Path, env: dict[str, str]) -> None:
+    sub = tmp_path / "s1" / "subagents" / "agent-a9.jsonl"
+    write_transcript(sub, "sp1", [memory_file(tmp_path)])
+    hook_input = {
+        "hook_event_name": "SubagentStop",
+        "session_id": "s1",
+        "transcript_path": str(tmp_path / "s1.jsonl"),
+        "agent_id": "a9",
+    }
+    code, out, err = run(hook_input, env, FakeRunner(ISSUE))
+    # SubagentStop stays synchronous: a JSON block on stdout, exit 0.
+    assert (code, err) == (0, "")
+    assert json.loads(out)["decision"] == "block"
+    assert "final report" in json.loads(out)["reason"]
+    assert "\ta9\t" in log_text(env)
+
+
+def test_cli_end_to_end_with_fake_claude(tmp_path: Path, env: dict[str, str]) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\necho '{ISSUE}'\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    proc = subprocess.run(
+        ["uv", "run", "--no-project", "--script", str(HOOK)],
+        input=json.dumps(stop_input(t)),
+        capture_output=True,
+        text=True,
+        env={**os.environ, **env, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        timeout=120,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert proc.stdout == ""
+    assert "round 1/5" in proc.stderr

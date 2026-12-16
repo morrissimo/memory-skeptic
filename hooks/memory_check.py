@@ -1,0 +1,705 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Claude Code Stop/SubagentStop hook: cross-examine this turn's memory writes.
+
+When Claude writes or edits a memory file during a turn, this hook asks Haiku
+(via ``claude -p``) whether the memory overclaims, contradicts sibling
+memories, is missing from the MEMORY.md index, or has staleness hazards. If
+Haiku reports issues, the hook blocks the stop so Claude explains the
+findings and adjusts the memory. Everything else is silent.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+try:  # POSIX only; without it, overlapping checks simply aren't serialised.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+# Tools whose tool_use input carries a file_path that is written.
+WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit"})
+# Most times the hook may block for one (session, agent, prompt).
+MAX_ROUNDS = 5
+ROUNDS_MAX_AGE = 86400
+# If Claude Code ever records Stop-hook feedback as a user message, it must not
+# count as a new prompt, or every block would reset the round counter.
+# User-type records that Claude Code injects rather than the person typing them: sync
+# hook feedback, asyncRewake / background-task wake-ups, and local command output.
+HOOK_FEEDBACK_PREFIXES = (
+    "Stop hook feedback",
+    "SubagentStop hook feedback",
+    "<task-notification>",
+    "<local-command-stdout>",
+)
+
+
+def load_transcript(path: Path) -> list[dict]:
+    """Read a transcript JSONL file into records, skipping unparseable lines.
+
+    A missing or unreadable file yields an empty list. The last line may be
+    half-written while Claude Code is still appending, so bad lines are
+    skipped rather than fatal.
+    """
+    return list(reversed(list(iter_records_reversed(path))))
+
+
+def _parse_line(line: bytes) -> dict | None:
+    """Parse one JSONL line into a dict record, or None if blank or invalid."""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        rec = json.loads(line)
+    except ValueError:  # JSONDecodeError and bad UTF-8 both subclass ValueError
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def iter_records_reversed(path: Path) -> Iterator[dict]:
+    """Yield transcript records newest first, parsing lazily.
+
+    Long sessions have transcripts of 100 MB+, and fully parsing them costs
+    seconds on every stop. Splitting bytes is cheap; JSON parsing is not, so
+    lines are only parsed as the caller walks backwards.
+    """
+    try:
+        lines = path.read_bytes().splitlines()
+    except OSError:
+        return
+    for line in reversed(lines):
+        rec = _parse_line(line)
+        if rec is not None:
+            yield rec
+
+
+def scan_transcript(path: Path, projects_root: Path, budget: int) -> tuple[str | None, list[Path], list[dict]]:
+    """(last prompt uuid, memory files written this turn, recent records oldest-first).
+
+    Parses only the current turn unless it wrote memory; then keeps walking
+    back until ``budget`` characters of conversation text are collected.
+    Recent records are ``[]`` when nothing was written.
+    """
+    records = iter_records_reversed(path)
+    turn_rev: list[dict] = []
+    prompt_uuid: str | None = None
+    for rec in records:
+        if is_genuine_prompt(rec):
+            prompt_uuid = rec.get("uuid")
+            turn_rev.append(rec)
+            break
+        turn_rev.append(rec)
+    turn = list(reversed(turn_rev[:-1] if prompt_uuid is not None else turn_rev))
+    written = memory_writes(turn, projects_root)
+    if not written:
+        return prompt_uuid, [], []
+    recent_rev = list(turn_rev)
+    used = sum(len(line) for rec in recent_rev for line in _record_lines(rec))
+    for rec in records:
+        if used >= budget:
+            break
+        recent_rev.append(rec)
+        used += sum(len(line) for line in _record_lines(rec))
+    return prompt_uuid, written, list(reversed(recent_rev))
+
+
+def _content(record: dict) -> Any:
+    """Return a record's message content, or None."""
+    message = record.get("message")
+    return message.get("content") if isinstance(message, dict) else None
+
+
+def is_genuine_prompt(record: dict) -> bool:
+    """True if the record is a prompt the person typed (not a tool result or meta)."""
+    if record.get("type") != "user" or record.get("isMeta") is True:
+        return False
+    origin = record.get("origin")
+    # Newer transcripts tag who produced a user record; only "human" is a prompt.
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return False
+    content = _content(record)
+    if isinstance(content, str):
+        return not content.startswith(HOOK_FEEDBACK_PREFIXES)
+    if isinstance(content, list):
+        # Tool results are also type "user"; a prompt never carries one.
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return False
+        first_text = next(
+            (b.get("text") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)), ""
+        )
+        return not first_text.startswith(HOOK_FEEDBACK_PREFIXES)
+    return False
+
+
+def current_turn(records: list[dict]) -> tuple[str | None, list[dict]]:
+    """Split off the current turn: (uuid of the last genuine prompt, records after it).
+
+    With no genuine prompt (for example a subagent transcript whose first
+    record is shaped differently), the whole transcript is the turn.
+    """
+    for i in range(len(records) - 1, -1, -1):
+        if is_genuine_prompt(records[i]):
+            return records[i].get("uuid"), records[i + 1 :]
+    return None, records
+
+
+def is_memory_path(path: Path, projects_root: Path) -> bool:
+    """True for ``<projects_root>/<project>/memory/<name>.md`` exactly."""
+    if path.suffix != ".md" or path.parent.name != "memory":
+        return False
+    return path.parent.parent.parent == projects_root
+
+
+def memory_writes(turn: list[dict], projects_root: Path) -> list[Path]:
+    """Memory files written in this turn that still exist, deduplicated, first-seen order."""
+    seen: list[Path] = []
+    for rec in turn:
+        if rec.get("type") != "assistant":
+            continue
+        content = _content(rec)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                continue
+            if block.get("name") not in WRITE_TOOLS:
+                continue
+            raw = (block.get("input") or {}).get("file_path")
+            if not isinstance(raw, str):
+                continue
+            path = Path(raw)
+            if path in seen or not is_memory_path(path, projects_root) or not path.is_file():
+                continue
+            seen.append(path)
+    return seen
+
+
+def _safe(name: str) -> str:
+    """Make an id safe to use inside a filename."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def rounds_path(state_dir: Path, session_id: str, agent_id: str | None) -> Path:
+    """Path of the round-state file for a session (main) or one of its subagents."""
+    return state_dir / f"rounds-{_safe(session_id)}-{_safe(agent_id or 'main')}.json"
+
+
+def _fresh_rounds(prompt_uuid: str | None) -> dict:
+    """Round state for a prompt that has not been blocked yet."""
+    return {"prompt_uuid": prompt_uuid, "rounds": 0, "last_findings": []}
+
+
+def load_rounds(path: Path, prompt_uuid: str | None) -> dict:
+    """Load round state; anything missing, corrupt, or for another prompt starts fresh."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _fresh_rounds(prompt_uuid)
+    if (
+        not isinstance(state, dict)
+        or state.get("prompt_uuid") != prompt_uuid
+        or not isinstance(state.get("rounds"), int)
+        or not isinstance(state.get("last_findings"), list)
+    ):
+        return _fresh_rounds(prompt_uuid)
+    return state
+
+
+def save_rounds(path: Path, state: dict) -> None:
+    """Write round state atomically (temp file in the same dir, then replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rounds-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def prune_rounds(state_dir: Path, now: float, max_age: float = ROUNDS_MAX_AGE) -> None:
+    """Delete round-state and lock files not touched within ``max_age`` seconds.
+
+    Lock files are safe to prune: acquiring one refreshes its mtime, and no check
+    holds a lock for anywhere near ``max_age``.
+    """
+    for pattern in ("rounds-*.json", "rounds-*.lock"):
+        for f in state_dir.glob(pattern):
+            try:
+                if now - f.stat().st_mtime > max_age:
+                    f.unlink()
+            except OSError:
+                continue
+
+
+# Longest a check waits for an overlapping check of the same session to finish.
+# Stays under the hook's 120 s timeout; the Haiku call itself is capped at 90 s.
+LOCK_WAIT = 100.0
+LOCK_POLL = 0.2
+
+
+def lock_path(state_dir: Path, session_id: str, agent_id: str | None) -> Path:
+    """Path of the lock file that serialises checks for one session (main) or subagent."""
+    return rounds_path(state_dir, session_id, agent_id).with_suffix(".lock")
+
+
+@contextmanager
+def session_lock(path: Path, wait: float) -> Iterator[bool]:
+    """Hold an exclusive lock on ``path``; yield False if it stayed busy for ``wait`` seconds.
+
+    Async Stop hooks can overlap: Claude stops, a check starts, the person replies,
+    Claude writes again and stops, and a second check starts. Without the lock both
+    read-modify-write the same round-state file. The second check waits, then reads
+    the transcript itself, so writes made after the first check started still get checked.
+    """
+    if fcntl is None:
+        yield True
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(LOCK_POLL)
+        os.utime(fd)  # marks the lock as in use, so prune_rounds leaves it alone
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+CONVERSATION_BUDGET = 30_000
+SIBLINGS_BUDGET = 20_000
+CATEGORIES = ("overclaim", "inconsistency", "index", "staleness")
+
+
+ACTION_MAX = 200
+# Tool-input keys that best identify what a call did, in preference order.
+_ACTION_KEYS = ("file_path", "notebook_path", "command", "url", "path", "pattern", "query", "description")
+
+
+def _action_line(block: dict) -> str:
+    """One compact line for a tool call: tool name plus its identifying argument (never bodies)."""
+    name = str(block.get("name") or "tool")
+    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+    arg = next((str(inp[k]) for k in _ACTION_KEYS if isinstance(inp.get(k), str) and inp[k].strip()), "")
+    line = f"ASSISTANT ACTION: {name} {' '.join(arg.split())}".rstrip()
+    return line if len(line) <= ACTION_MAX else line[: ACTION_MAX - 1] + "…"
+
+
+def _record_lines(record: dict) -> list[str]:
+    """Readable conversation lines for one record: prompts, assistant text, and tool-call summaries."""
+    content = _content(record)
+    if record.get("type") == "user":
+        if not is_genuine_prompt(record):
+            return []
+        if isinstance(content, str):
+            return [f"USER: {content.strip()}"]
+        return [
+            f"USER: {b['text'].strip()}"
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        ]
+    if record.get("type") == "assistant" and isinstance(content, list):
+        lines = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                lines.append(f"ASSISTANT: {b['text'].strip()}")
+            elif b.get("type") == "tool_use":
+                # Without these, anything the assistant did but didn't narrate looks unsupported.
+                lines.append(_action_line(b))
+        return lines
+    return []
+
+
+def conversation_text(records: list[dict], budget: int) -> str:
+    """The most recent user/assistant text that fits in ``budget`` characters, oldest first."""
+    lines = [line for rec in records for line in _record_lines(rec)]
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        cost = len(line) + (1 if kept else 0)  # +1 for the joining newline
+        if used + cost > budget:
+            if not kept:
+                # A single huge latest message: keep its tail.
+                kept.append(line[-budget:])
+            break
+        kept.append(line)
+        used += cost
+    return "\n".join(reversed(kept))
+
+
+def read_siblings(memory_dir: Path, exclude: set[Path], budget: int) -> dict[Path, str]:
+    """Other memory files in ``memory_dir`` (MEMORY.md first) that fit in ``budget`` chars.
+
+    A file too big for the remaining budget is skipped, not a stop: smaller
+    files after it still get shown.
+    """
+    files = sorted(memory_dir.glob("*.md"), key=lambda p: (p.name != "MEMORY.md", p.name))
+    out: dict[Path, str] = {}
+    used = 0
+    for f in files:
+        if f in exclude:
+            continue
+        try:
+            body = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if used + len(body) > budget:
+            continue
+        out[f] = body
+        used += len(body)
+    return out
+
+
+# Markdown link targets like (feedback_x.md) or (./feedback_x.md).
+_LINK_RE = re.compile(r"\(\s*(?:\./)?([^()\s/]+\.md)\s*\)")
+
+
+def index_findings(written: list[Path]) -> list[dict]:
+    """Deterministic MEMORY.md checks for this turn's writes.
+
+    - A written memory file (other than MEMORY.md) must be linked from its
+      directory's MEMORY.md.
+    - If MEMORY.md itself was written, every .md it links must exist.
+    The existing backlog is not audited: only files written this turn.
+    """
+    findings: list[dict] = []
+    for path in written:
+        index = path.parent / "MEMORY.md"
+        if path.name == "MEMORY.md":
+            try:
+                links = _LINK_RE.findall(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            for name in dict.fromkeys(links):
+                if not (path.parent / name).is_file():
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "category": "index",
+                            "problem": f"MEMORY.md links {name}, which does not exist.",
+                            "suggestion": "Remove the entry or create the file.",
+                        }
+                    )
+            continue
+        try:
+            linked = set(_LINK_RE.findall(index.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            linked = None
+        if linked is None or path.name not in linked:
+            findings.append(
+                {
+                    "file": str(path),
+                    "category": "index",
+                    "problem": "Not listed in MEMORY.md, so future sessions will not load it."
+                    if linked is not None
+                    else "This memory directory has no MEMORY.md index.",
+                    "suggestion": "Add a one-line pointer to MEMORY.md.",
+                }
+            )
+    return findings
+
+
+PROMPT_INSTRUCTIONS = """\
+You are auditing long-term memory notes that an AI assistant (Claude) just wrote \
+about its user, Robert. Future sessions will read these notes and believe them. \
+Your job is to catch anything that would make a future session believe something \
+false, overstated, or contradictory.
+
+Check each WRITTEN MEMORY for:
+- overclaim: claims broader, stronger, more certain, or more permanent than the \
+RECENT CONVERSATION supports (e.g. "always" from a single remark, inferred \
+preferences stated as fact, Claude's own guesses attributed to Robert).
+- inconsistency: contradicts another memory file shown under SIBLING MEMORIES. \
+Sibling contents may be truncated to fit; ALL FILES lists every file in the \
+directory. Never report a file as missing or unindexed (that is checked separately).
+- staleness: relative dates ("today", "next week") that should be absolute, or \
+time-bound facts phrased as permanent.
+
+In RECENT CONVERSATION, "ASSISTANT ACTION:" lines are tool calls the assistant \
+actually made (tool name plus file path or command; contents omitted). A Write or \
+Edit to a path is evidence that file was created or changed; do not report a claim \
+about a file as unsupported when an action shows the assistant wrote it.
+
+Report only issues that would mislead a future session. Report nothing for style, \
+wording, formatting, or length. If the conversation shown does not cover a claim, \
+judge whether the claim is plausibly something Robert said; do not flag a claim \
+merely because the excerpt is short.
+
+Reply with JSON only, no prose:
+{"issues": [{"file": "<path>", "category": "overclaim|inconsistency|staleness", \
+"claim": "<the text at issue>", "problem": "<what is wrong>", "suggestion": "<how to fix>"}]}
+Use {"issues": []} when there is nothing to report.
+"""
+
+
+def build_prompt(
+    written: dict[Path, str],
+    siblings: dict[Path, str],
+    listing: list[str],
+    conversation: str,
+    previous_findings: list[dict],
+) -> str:
+    """Assemble the checker prompt for Haiku."""
+    parts = [PROMPT_INSTRUCTIONS]
+    parts.append("=== WRITTEN MEMORY (check these) ===")
+    for path, body in written.items():
+        parts.append(f"--- {path} ---\n{body}")
+    parts.append("=== ALL FILES IN THE MEMORY DIRECTORY ===\n" + ("\n".join(listing) or "(none)"))
+    parts.append("=== SIBLING MEMORIES (context only; may be truncated) ===")
+    if siblings:
+        for path, body in siblings.items():
+            parts.append(f"--- {path} ---\n{body}")
+    else:
+        parts.append("(none)")
+    if previous_findings:
+        parts.append(
+            "=== PREVIOUS FINDINGS ===\n"
+            "You raised these earlier this turn, and the assistant has already responded "
+            "to them in the conversation below. If the memory was fixed, or the assistant "
+            "gave a reasonable defense, do not repeat the finding.\n"
+            + json.dumps(previous_findings, indent=1)
+        )
+    parts.append("=== RECENT CONVERSATION ===\n" + (conversation or "(none available)"))
+    return "\n\n".join(parts)
+
+
+def parse_findings(text: str) -> list[dict] | None:
+    """Extract the issues list from Haiku's reply; None if it is not usable JSON."""
+    # Take the outermost {...}; this also strips code fences and surrounding prose.
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+        return None
+    return [
+        i
+        for i in data["issues"]
+        if isinstance(i, dict) and isinstance(i.get("file"), str) and isinstance(i.get("problem"), str)
+    ]
+
+
+def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str:
+    """The block reason Claude (and Robert) will see."""
+    n = len(findings)
+    lines = [f"memory check (round {round_no}/{MAX_ROUNDS}): {n} issue{'s' if n != 1 else ''}"]
+    for f in findings:
+        cat = f.get("category") or "issue"
+        line = f"- {f['file']} [{cat}] {f['problem']}"
+        if f.get("claim"):
+            line += f' (claim: "{f["claim"]}")'
+        if f.get("suggestion"):
+            line += f" Suggestion: {f['suggestion']}"
+        lines.append(line)
+    if is_subagent:
+        lines.append(
+            "Fix the memory or say why it stands, and include these findings and what you "
+            "did in your final report so the parent session can relay them to Robert."
+        )
+    else:
+        lines.append(
+            "Explain each finding to Robert in plain words — through the channel he is using "
+            "(e.g. a messaging plugin's reply tool) if this turn came from one — then fix the memory "
+            "or say why it stands."
+        )
+    return "\n".join(lines)
+
+
+CHILD_TIMEOUT = 90
+CHILD_ENV = "CC_MEMORY_CHECK_CHILD"
+HAIKU_COMMAND = [
+    "claude",
+    "-p",
+    # Don't save each check as a resumable session (it holds conversation excerpts).
+    "--no-session-persistence",
+    "--model",
+    "haiku",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    '{"disableAllHooks": true}',
+]
+
+
+def run_haiku(prompt: str, cwd: Path, timeout: int = CHILD_TIMEOUT) -> str:
+    """Ask Haiku via ``claude -p``; raise on timeout or non-zero exit, return stdout."""
+    cwd.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        HAIKU_COMMAND,
+        input=prompt,
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        # The child flag stops this hook from running inside its own child session.
+        env={**os.environ, CHILD_ENV: "1"},
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"claude -p exited {proc.returncode}: {proc.stderr.strip()[:200]}")
+    return proc.stdout
+
+
+def resolve_transcript(hook_input: dict) -> tuple[Path | None, str | None]:
+    """(transcript to check, agent id) for a Stop or SubagentStop hook input."""
+    raw = hook_input.get("transcript_path")
+    if hook_input.get("hook_event_name") != "SubagentStop":
+        return (Path(raw) if isinstance(raw, str) else None), None
+    agent_id = hook_input.get("agent_id")
+    agent_id = agent_id if isinstance(agent_id, str) else None
+    explicit = hook_input.get("agent_transcript_path")
+    if isinstance(explicit, str):
+        return Path(explicit), agent_id
+    session_id = hook_input.get("session_id")
+    if isinstance(raw, str) and isinstance(session_id, str) and agent_id:
+        # Layout observed on disk: <dir>/<session_id>/subagents/agent-<id>.jsonl
+        return Path(raw).parent / session_id / "subagents" / f"agent-{agent_id}.jsonl", agent_id
+    return None, agent_id
+
+
+def log(state_dir: Path, now: float, session_id: str, agent_id: str | None, outcome: str) -> None:
+    """Append one tab-separated line to the hook log; never raises."""
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
+        with (state_dir / "memory_check.log").open("a", encoding="utf-8") as f:
+            f.write(f"{stamp}\t{session_id}\t{agent_id or 'main'}\t{outcome}\n")
+    except Exception:
+        pass
+
+
+def main(
+    stdin: TextIO,
+    stdout: TextIO,
+    env: Mapping[str, str],
+    now: float,
+    runner: Callable[[str, Path], str] = run_haiku,
+    stderr: TextIO | None = None,
+) -> int:
+    """Run the hook; silent (exit 0) unless the check finds issues.
+
+    On issues: a main-session Stop writes the findings to stderr and returns 2, which an
+    ``asyncRewake`` hook turns into a wake-up for Claude (rendered as a bare "Stop hook
+    feedback" line). A SubagentStop prints a synchronous JSON block and returns 0, so the
+    findings reach the subagent itself rather than waking the parent.
+    """
+    stderr = stderr if stderr is not None else sys.stderr
+    if env.get(CHILD_ENV) == "1":
+        return 0
+    claude_dir = Path.home() / ".claude"
+    projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")
+    state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check")
+    session_id, agent_id = "?", None
+    try:
+        hook_input = json.loads(stdin.read())
+        if not isinstance(hook_input, dict):
+            return 0
+        session_id = str(hook_input.get("session_id") or "?")
+        transcript, agent_id = resolve_transcript(hook_input)
+        if transcript is None:
+            return 0
+        _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+        if not written:
+            return 0
+        with session_lock(lock_path(state_dir, session_id, agent_id), LOCK_WAIT) as acquired:
+            if not acquired:
+                log(state_dir, now, session_id, agent_id, "busy")
+                return 0
+            # Re-read under the lock: an overlapping check may have just finished,
+            # and the transcript may have grown while this one waited.
+            prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+            if not written:
+                return 0
+            return _check(written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr)
+    except Exception as exc:  # never break the session
+        log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
+        return 0
+
+
+def _check(
+    written: list[Path],
+    records: list[dict],
+    prompt_uuid: str | None,
+    state_dir: Path,
+    session_id: str,
+    agent_id: str | None,
+    now: float,
+    runner: Callable[[str, Path], str],
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int:
+    """Check this turn's memory writes and report findings; the caller holds the session lock."""
+    rpath = rounds_path(state_dir, session_id, agent_id)
+    rounds = load_rounds(rpath, prompt_uuid)
+    if rounds["rounds"] >= MAX_ROUNDS:
+        log(state_dir, now, session_id, agent_id, "cap reached")
+        return 0
+
+    bodies = {p: p.read_text(encoding="utf-8", errors="replace") for p in written}
+    siblings: dict[Path, str] = {}
+    listing: list[str] = []
+    for memory_dir in dict.fromkeys(p.parent for p in written):
+        remaining = SIBLINGS_BUDGET - sum(len(v) for v in siblings.values())
+        siblings.update(read_siblings(memory_dir, set(written), remaining))
+        listing.extend(str(f) for f in sorted(memory_dir.glob("*.md")))
+    prompt = build_prompt(
+        bodies, siblings, listing, conversation_text(records, CONVERSATION_BUDGET), rounds["last_findings"]
+    )
+
+    # Index problems are checked in Python (certain); Haiku judges the rest.
+    haiku = parse_findings(runner(prompt, state_dir))
+    if haiku is None:
+        log(state_dir, now, session_id, agent_id, "unparseable")
+        haiku = []
+    findings = index_findings(written) + haiku
+    if not findings:
+        rounds["last_findings"] = []
+        save_rounds(rpath, rounds)
+        log(state_dir, now, session_id, agent_id, "clean")
+        return 0
+
+    rounds["rounds"] += 1
+    rounds["last_findings"] = findings
+    save_rounds(rpath, rounds)
+    reason = format_reason(findings, rounds["rounds"], is_subagent=agent_id is not None)
+    log(state_dir, now, session_id, agent_id, f"issues:{len(findings)}")
+    prune_rounds(state_dir, now)
+    if agent_id is not None:
+        stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
+        return 0
+    stderr.write(reason + "\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.stdin, sys.stdout, os.environ, time.time()))
