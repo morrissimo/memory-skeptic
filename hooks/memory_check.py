@@ -617,6 +617,18 @@ def resolve_transcript(hook_input: dict) -> tuple[Path | None, str | None]:
     return None, agent_id
 
 
+def _expand(path: Path) -> Path:
+    """Expand a leading ``~``; a ``~user`` naming no known user is left as written.
+
+    ``Path.expanduser`` raises RuntimeError in that case, and a path variable with a
+    typo must not crash the hook on every stop.
+    """
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        return path
+
+
 def log(state_dir: Path, now: float, session_id: str, agent_id: str | None, outcome: str) -> None:
     """Append one tab-separated line to the hook log; never raises."""
     try:
@@ -652,15 +664,15 @@ def main(
     # Claude Code's own config-dir variable; its projects/ and our state/ live under it.
     claude_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     # Settings "env" values arrive unexpanded, so expand a leading "~" here.
-    projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects").expanduser()
-    state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check").expanduser()
+    projects_root = _expand(Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects"))
+    state_dir = _expand(Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check"))
     name = user_name(env)
     session_id, agent_id = "?", None
     try:
         # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
         # is_memory_path matches through symlinks (macOS /tmp is /private/tmp).
         raw_memory_dir = env.get("CC_MEMORY_CHECK_MEMORY_DIR")
-        memory_dir = Path(raw_memory_dir).expanduser().resolve() if raw_memory_dir else None
+        memory_dir = _expand(Path(raw_memory_dir)).resolve() if raw_memory_dir else None
         hook_input = json.loads(stdin.read())
         if not isinstance(hook_input, dict):
             return 0

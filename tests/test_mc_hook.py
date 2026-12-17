@@ -211,6 +211,34 @@ def test_memory_dir_env_expands_tilde(tmp_path: Path, monkeypatch: pytest.Monkey
     assert not (tmp_path / "~").exists()
 
 
+@pytest.mark.parametrize(
+    "var", ["CC_MEMORY_CHECK_STATE_DIR", "CC_MEMORY_CHECK_PROJECTS_ROOT", "CC_MEMORY_CHECK_MEMORY_DIR"]
+)
+def test_unexpandable_tilde_user_does_not_crash(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    # Any path the fallback leaves unexpanded is relative, so keep it inside the temp dir.
+    monkeypatch.chdir(tmp_path)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    # A "~name" prefix naming no real user makes Path.expanduser raise RuntimeError.
+    code, _, _ = run(stop_input(t), {**env, var: "~nosuchuser_zz_memcheck/x"}, runner)
+    assert code == 0
+
+
+def test_projects_root_env_expands_tilde(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    t = tmp_path / "t.jsonl"
+    # memory_file writes under tmp_path/projects/proj/memory/, the default projects-root shape.
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    tilde_env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": "~/projects", "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "state")}
+    assert run(stop_input(t), tilde_env, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+
+
 def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])
