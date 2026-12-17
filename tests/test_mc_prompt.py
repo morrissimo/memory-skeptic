@@ -8,6 +8,7 @@ from memory_check import (
     format_reason,
     parse_findings,
     read_siblings,
+    user_name,
 )
 
 
@@ -69,13 +70,13 @@ def test_siblings_budget_and_index_first(tmp_path: Path) -> None:
 
 def test_prompt_contains_memory_and_conversation(tmp_path: Path) -> None:
     p = build_prompt(
-        {tmp_path / "m.md": "Robert always wants tabs"},
+        {tmp_path / "m.md": "Pat always wants tabs"},
         {tmp_path / "MEMORY.md": "- [M](m.md)"},
         ["MEMORY.md", "m.md"],
         "USER: I like tabs here",
         [],
     )
-    assert "Robert always wants tabs" in p
+    assert "Pat always wants tabs" in p
     assert "USER: I like tabs here" in p
     assert "- [M](m.md)" in p
     for cat in ("overclaim", "inconsistency", "staleness"):
@@ -121,7 +122,7 @@ def test_parse_drops_incomplete_entries() -> None:
     assert out == [{"file": "b.md", "problem": "q"}]
 
 
-def test_reason_main_mentions_robert_and_round() -> None:
+def test_reason_main_mentions_user_and_round() -> None:
     r = format_reason(
         [{"file": "/x/m.md", "category": "overclaim", "claim": "always", "problem": "said once", "suggestion": "soften"}],
         2,
@@ -129,10 +130,55 @@ def test_reason_main_mentions_robert_and_round() -> None:
     )
     assert "memory check (round 2/5): 1 issue" in r
     assert "/x/m.md" in r and "[overclaim]" in r and "said once" in r and "soften" in r
-    assert "Robert" in r
+    assert "the user" in r
     assert "final report" not in r
 
 
 def test_reason_subagent_mentions_final_report() -> None:
     r = format_reason([{"file": "m.md", "problem": "p"}], 1, is_subagent=True)
     assert "final report" in r
+
+
+FINDING = [{"file": "m.md", "problem": "p"}]
+
+
+def _prompt(name: str | None = None) -> str:
+    """Build a minimal prompt, with the default name unless one is given."""
+    args = ({Path("m.md"): "x"}, {}, [], "", [])
+    return build_prompt(*args) if name is None else build_prompt(*args, name=name)
+
+
+def test_default_user_name_in_prompt_and_reason() -> None:
+    texts = [
+        _prompt(),
+        format_reason(FINDING, 1, is_subagent=False),
+        format_reason(FINDING, 1, is_subagent=True),
+    ]
+    for t in texts:
+        assert "the user" in t
+        assert "Robert" not in t
+
+
+def test_custom_user_name_in_prompt_and_reason() -> None:
+    texts = [
+        _prompt("Ada"),
+        format_reason(FINDING, 1, is_subagent=False, name="Ada"),
+        format_reason(FINDING, 1, is_subagent=True, name="Ada"),
+    ]
+    for t in texts:
+        assert "Ada" in t
+        assert "Robert" not in t
+
+
+def test_user_name_whitespace() -> None:
+    assert user_name({"CC_MEMORY_CHECK_USER_NAME": "  Ada\n  Lovelace  "}) == "Ada Lovelace"
+    assert user_name({"CC_MEMORY_CHECK_USER_NAME": "Ada   Byron"}) == "Ada Byron"
+    assert user_name({"CC_MEMORY_CHECK_USER_NAME": " \n\t "}) == "the user"
+    assert user_name({"CC_MEMORY_CHECK_USER_NAME": ""}) == "the user"
+    assert user_name({}) == "the user"
+
+
+def test_prompt_keeps_json_example() -> None:
+    for p in (_prompt(), _prompt("Ada")):
+        assert '{"issues": []}' in p
+        assert "{user_name}" not in p

@@ -55,7 +55,7 @@ def write_transcript(path: Path, prompt_uuid: str, written: list[Path]) -> None:
     path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
 
 
-def memory_file(tmp_path: Path, name: str = "m.md", body: str = "Robert always wants tabs") -> Path:
+def memory_file(tmp_path: Path, name: str = "m.md", body: str = "Pat always wants tabs") -> Path:
     """Create a memory file, properly indexed in MEMORY.md, under the temp projects root."""
     mem = tmp_path / "projects" / "proj" / "memory"
     mem.mkdir(parents=True, exist_ok=True)
@@ -126,9 +126,18 @@ def test_clean_findings_silent_and_logged(tmp_path: Path, env: dict[str, str]) -
     write_transcript(t, "p1", [memory_file(tmp_path)])
     runner = FakeRunner(CLEAN)
     assert run(stop_input(t), env, runner) == (0, "", "")
-    assert "Robert always wants tabs" in runner.prompts[0]
+    assert "Pat always wants tabs" in runner.prompts[0]
     assert "please remember I like tabs" in runner.prompts[0]
     assert "\tclean" in log_text(env)
+
+
+def test_user_name_env_reaches_prompt_and_reason(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    _, _, err = run(stop_input(t), {**env, "CC_MEMORY_CHECK_USER_NAME": "Ada"}, runner)
+    assert "Ada" in runner.prompts[0]
+    assert "Explain each finding to Ada" in err
 
 
 def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:

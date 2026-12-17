@@ -425,16 +425,34 @@ def index_findings(written: list[Path]) -> list[dict]:
     return findings
 
 
+USER_NAME_ENV = "CC_MEMORY_CHECK_USER_NAME"
+DEFAULT_USER_NAME = "the user"
+
+
+def user_name(env: Mapping[str, str]) -> str:
+    """How prompts and findings refer to the person: the env value on one line, or "the user"."""
+    # split()/join trims the ends and collapses newlines and runs of whitespace.
+    return " ".join(env.get(USER_NAME_ENV, "").split()) or DEFAULT_USER_NAME
+
+
+def _with_name(template: str, name: str) -> str:
+    """Fill the ``{user_name}`` placeholder.
+
+    Not ``str.format``: the prompt contains literal JSON braces, which it would reject.
+    """
+    return template.replace("{user_name}", name)
+
+
 PROMPT_INSTRUCTIONS = """\
 You are auditing long-term memory notes that an AI assistant (Claude) just wrote \
-about its user, Robert. Future sessions will read these notes and believe them. \
+about the person it works with, referred to below as {user_name}. Future sessions will read these notes and believe them. \
 Your job is to catch anything that would make a future session believe something \
 false, overstated, or contradictory.
 
 Check each WRITTEN MEMORY for:
 - overclaim: claims broader, stronger, more certain, or more permanent than the \
 RECENT CONVERSATION supports (e.g. "always" from a single remark, inferred \
-preferences stated as fact, Claude's own guesses attributed to Robert).
+preferences stated as fact, Claude's own guesses attributed to {user_name}).
 - inconsistency: contradicts another memory file shown under SIBLING MEMORIES. \
 Sibling contents may be truncated to fit; ALL FILES lists every file in the \
 directory. Never report a file as missing or unindexed (that is checked separately).
@@ -448,7 +466,7 @@ about a file as unsupported when an action shows the assistant wrote it.
 
 Report only issues that would mislead a future session. Report nothing for style, \
 wording, formatting, or length. If the conversation shown does not cover a claim, \
-judge whether the claim is plausibly something Robert said; do not flag a claim \
+judge whether the claim is plausibly something {user_name} said; do not flag a claim \
 merely because the excerpt is short.
 
 Reply with JSON only, no prose:
@@ -464,9 +482,10 @@ def build_prompt(
     listing: list[str],
     conversation: str,
     previous_findings: list[dict],
+    name: str = DEFAULT_USER_NAME,
 ) -> str:
-    """Assemble the checker prompt for Haiku."""
-    parts = [PROMPT_INSTRUCTIONS]
+    """Assemble the checker prompt for Haiku; ``name`` is how it refers to the person."""
+    parts = [_with_name(PROMPT_INSTRUCTIONS, name)]
     parts.append("=== WRITTEN MEMORY (check these) ===")
     for path, body in written.items():
         parts.append(f"--- {path} ---\n{body}")
@@ -508,8 +527,8 @@ def parse_findings(text: str) -> list[dict] | None:
     ]
 
 
-def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str:
-    """The block reason Claude (and Robert) will see."""
+def format_reason(findings: list[dict], round_no: int, is_subagent: bool, name: str = DEFAULT_USER_NAME) -> str:
+    """The block reason Claude (and the person, called ``name``) will see."""
     n = len(findings)
     lines = [f"memory check (round {round_no}/{MAX_ROUNDS}): {n} issue{'s' if n != 1 else ''}"]
     for f in findings:
@@ -521,16 +540,17 @@ def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str
             line += f" Suggestion: {f['suggestion']}"
         lines.append(line)
     if is_subagent:
-        lines.append(
+        closing = (
             "Fix the memory or say why it stands, and include these findings and what you "
-            "did in your final report so the parent session can relay them to Robert."
+            "did in your final report so the parent session can relay them to {user_name}."
         )
     else:
-        lines.append(
-            "Explain each finding to Robert in plain words — through the channel he is using "
+        closing = (
+            "Explain each finding to {user_name} in plain words — through the channel they are using "
             "(e.g. a messaging plugin's reply tool) if this turn came from one — then fix the memory "
             "or say why it stands."
         )
+    lines.append(_with_name(closing, name))
     return "\n".join(lines)
 
 
@@ -623,6 +643,7 @@ def main(
     claude_dir = Path.home() / ".claude"
     projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")
     state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check")
+    name = user_name(env)
     session_id, agent_id = "?", None
     try:
         hook_input = json.loads(stdin.read())
@@ -644,7 +665,9 @@ def main(
             prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
             if not written:
                 return 0
-            return _check(written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr)
+            return _check(
+                written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr, name
+            )
     except Exception as exc:  # never break the session
         log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
         return 0
@@ -661,6 +684,7 @@ def _check(
     runner: Callable[[str, Path], str],
     stdout: TextIO,
     stderr: TextIO,
+    name: str = DEFAULT_USER_NAME,
 ) -> int:
     """Check this turn's memory writes and report findings; the caller holds the session lock."""
     rpath = rounds_path(state_dir, session_id, agent_id)
@@ -677,7 +701,7 @@ def _check(
         siblings.update(read_siblings(memory_dir, set(written), remaining))
         listing.extend(str(f) for f in sorted(memory_dir.glob("*.md")))
     prompt = build_prompt(
-        bodies, siblings, listing, conversation_text(records, CONVERSATION_BUDGET), rounds["last_findings"]
+        bodies, siblings, listing, conversation_text(records, CONVERSATION_BUDGET), rounds["last_findings"], name
     )
 
     # Index problems are checked in Python (certain); Haiku judges the rest.
@@ -695,7 +719,7 @@ def _check(
     rounds["rounds"] += 1
     rounds["last_findings"] = findings
     save_rounds(rpath, rounds)
-    reason = format_reason(findings, rounds["rounds"], is_subagent=agent_id is not None)
+    reason = format_reason(findings, rounds["rounds"], is_subagent=agent_id is not None, name=name)
     log(state_dir, now, session_id, agent_id, f"issues:{len(findings)}")
     prune_rounds(state_dir, now)
     if agent_id is not None:
