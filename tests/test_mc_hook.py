@@ -140,6 +140,32 @@ def test_user_name_env_reaches_prompt_and_reason(tmp_path: Path, env: dict[str, 
     assert "Explain each finding to Ada" in err
 
 
+def test_config_dir_env_moves_defaults(tmp_path: Path) -> None:
+    config = tmp_path / "cfg"
+    mem = config / "projects" / "p" / "memory"
+    mem.mkdir(parents=True)
+    m = mem / "m.md"
+    m.write_text("Pat always wants tabs")
+    (mem / "MEMORY.md").write_text("- [M](m.md) — test\n")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [m])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {"CLAUDE_CONFIG_DIR": str(config)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    assert "\tclean" in (config / "state" / "memory_check" / "memory_check.log").read_text()
+
+
+def test_explicit_overrides_beat_config_dir(tmp_path: Path, env: dict[str, str]) -> None:
+    config = tmp_path / "cfg"
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {**env, "CLAUDE_CONFIG_DIR": str(config)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    assert "\tclean" in log_text(env)
+    assert not config.exists()
+
+
 def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])

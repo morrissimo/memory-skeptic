@@ -640,7 +640,8 @@ def main(
     # Per-session off switch: checked before stdin is read, so nothing is logged or written.
     if env.get(DISABLED_ENV, "").lower() in ("1", "true"):
         return 0
-    claude_dir = Path.home() / ".claude"
+    # Claude Code's own config-dir variable; its projects/ and our state/ live under it.
+    claude_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")
     state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check")
     name = user_name(env)
