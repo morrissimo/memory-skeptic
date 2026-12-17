@@ -719,7 +719,7 @@ def _check(
     runner: Callable[[str, Path], str],
     stdout: TextIO,
     stderr: TextIO,
-    name: str = DEFAULT_USER_NAME,
+    name: str,
 ) -> int:
     """Check this turn's memory writes and report findings; the caller holds the session lock."""
     rpath = rounds_path(state_dir, session_id, agent_id)
