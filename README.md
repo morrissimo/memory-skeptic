@@ -125,7 +125,7 @@ Notes:
 
 ### Turning it off
 
-`CC_MEMORY_CHECK_DISABLED` is read when Claude Code starts, so it can't be switched mid-session.
+The hook reads `CC_MEMORY_CHECK_DISABLED` from its environment each time it runs, and it inherits that environment from Claude Code. Set the variable before you start the session. Whether editing a settings `env` block reaches a session that is already running is untested.
 
 | To turn off | Do this |
 | :- | :- |
@@ -150,7 +150,7 @@ If you set Claude Code's `autoMemoryDirectory`, the hook can't see that setting.
 
 ## Where to look
 
-- `memory_check.log` in the state directory (by default `~/.claude/state/memory_check/`) has one line per check. The outcome is one of `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy` or `error:<type>`.
+- `memory_check.log` in the state directory (by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has one line per check. The outcome is one of `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy` or `error:<type>`.
 - Round counters and lock files live alongside it (`rounds-*.json`, `rounds-*.lock`) and are pruned after a day.
 
 ## Windows
