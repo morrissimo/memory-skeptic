@@ -13,8 +13,9 @@ VERSION = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["
 
 # Fenced ```json blocks, possibly indented (e.g. inside a list item).
 JSON_BLOCKS = re.findall(r"^[ \t]*```json[ \t]*\n(.*?)^[ \t]*```", README, re.MULTILINE | re.DOTALL)
-# The download URL for the script; group 1 is the git ref it pins.
-DOWNLOAD_URL = re.compile(r"https://raw\.githubusercontent\.com/morrissimo/memory-skeptic/([^/\s]+)/hooks/memory_check\.py")
+# The download URL for the script; group 1 is the git ref it pins. The ref may contain
+# slashes (raw.githubusercontent.com also serves refs/heads/<branch>), so all of it is captured.
+DOWNLOAD_URL = re.compile(r"https://raw\.githubusercontent\.com/morrissimo/memory-skeptic/(\S+?)/hooks/memory_check\.py")
 
 USER_COMMAND = "uv run --no-project --script ~/.claude/hooks/memory_check.py"
 SHARED_COMMAND = 'uv run --no-project --script "${CLAUDE_PROJECT_DIR}"/.claude/hooks/memory_check.py'
