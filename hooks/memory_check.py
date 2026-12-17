@@ -168,7 +168,15 @@ def is_memory_path(path: Path, projects_root: Path, memory_dir: Path | None = No
         return False
     if path.parent.name == "memory" and path.parent.parent.parent == projects_root:
         return True
-    return memory_dir is not None and path.parent.resolve() == memory_dir
+    if memory_dir is None:
+        return False
+    try:
+        parent = path.parent.resolve()
+    except (OSError, ValueError, RuntimeError):
+        # e.g. a null byte or a symlink loop: compare as written, so one bad path
+        # can't abort the check of the turn's other writes.
+        parent = path.parent
+    return parent == memory_dir
 
 
 def memory_writes(turn: list[dict], projects_root: Path, memory_dir: Path | None = None) -> list[Path]:

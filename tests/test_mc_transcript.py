@@ -136,3 +136,15 @@ def test_memory_dir_unset_unchanged(tmp_path: Path) -> None:
     mem.mkdir()
     (mem / "a.md").write_text("x")
     assert memory_writes([tool_use("Write", str(mem / "a.md"))], projects) == []
+
+
+def test_memory_dir_unresolvable_path_does_not_raise(tmp_path: Path) -> None:
+    projects, mem = tmp_path / "projects", (tmp_path / "custom-mem").resolve()
+    mem.mkdir()
+    good = mem / "a.md"
+    good.write_text("x")
+    # A null byte makes Path.resolve raise ValueError.
+    bad = mem / "x\0y" / "b.md"
+    assert not is_memory_path(bad, projects, mem)
+    # One bad path in the turn doesn't stop the good write from being checked.
+    assert memory_writes([tool_use("Write", str(bad)), tool_use("Write", str(good))], projects, mem) == [good]
