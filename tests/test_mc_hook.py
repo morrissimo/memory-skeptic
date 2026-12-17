@@ -166,6 +166,51 @@ def test_explicit_overrides_beat_config_dir(tmp_path: Path, env: dict[str, str])
     assert not config.exists()
 
 
+def custom_memory_file(mem: Path) -> Path:
+    """Create an indexed memory file directly in a custom (autoMemoryDirectory-style) folder."""
+    mem.mkdir(parents=True, exist_ok=True)
+    f = mem / "m.md"
+    f.write_text("Pat always wants tabs")
+    (mem / "MEMORY.md").write_text("- [M](m.md) — test\n")
+    return f
+
+
+@pytest.mark.parametrize("env_names_link", [True, False])
+def test_memory_dir_env_matches_through_symlink(tmp_path: Path, env: dict[str, str], env_names_link: bool) -> None:
+    real = tmp_path / "real-mem"
+    link = tmp_path / "link-mem"
+    custom_memory_file(real)
+    link.symlink_to(real, target_is_directory=True)
+    # One side names the symlink, the other the real directory.
+    env_dir, written_dir = (link, real) if env_names_link else (real, link)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [written_dir / "m.md"])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_MEMORY_DIR": str(env_dir)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+
+
+def test_memory_dir_env_expands_tilde(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Path.expanduser reads HOME, so point it at the temp dir.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Run from the temp dir, so an unexpanded "~" would create tmp_path/"~" rather than litter the repo.
+    monkeypatch.chdir(tmp_path)
+    custom_memory_file(tmp_path / "my-mem")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [tmp_path / "my-mem" / "m.md"])
+    runner = FakeRunner(CLEAN)
+    tilde_env = {
+        "CC_MEMORY_CHECK_MEMORY_DIR": "~/my-mem",
+        "CC_MEMORY_CHECK_PROJECTS_ROOT": "~/projects",
+        "CC_MEMORY_CHECK_STATE_DIR": "~/state",
+    }
+    assert run(stop_input(t), tilde_env, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    # The state dir's "~" expanded too: the log is under HOME, not in a literal "~" folder.
+    assert "\tclean" in (tmp_path / "state" / "memory_check.log").read_text()
+    assert not (tmp_path / "~").exists()
+
+
 def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])

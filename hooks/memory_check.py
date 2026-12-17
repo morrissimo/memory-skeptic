@@ -85,7 +85,9 @@ def iter_records_reversed(path: Path) -> Iterator[dict]:
             yield rec
 
 
-def scan_transcript(path: Path, projects_root: Path, budget: int) -> tuple[str | None, list[Path], list[dict]]:
+def scan_transcript(
+    path: Path, projects_root: Path, budget: int, memory_dir: Path | None = None
+) -> tuple[str | None, list[Path], list[dict]]:
     """(last prompt uuid, memory files written this turn, recent records oldest-first).
 
     Parses only the current turn unless it wrote memory; then keeps walking
@@ -102,7 +104,7 @@ def scan_transcript(path: Path, projects_root: Path, budget: int) -> tuple[str |
             break
         turn_rev.append(rec)
     turn = list(reversed(turn_rev[:-1] if prompt_uuid is not None else turn_rev))
-    written = memory_writes(turn, projects_root)
+    written = memory_writes(turn, projects_root, memory_dir)
     if not written:
         return prompt_uuid, [], []
     recent_rev = list(turn_rev)
@@ -155,14 +157,21 @@ def current_turn(records: list[dict]) -> tuple[str | None, list[dict]]:
     return None, records
 
 
-def is_memory_path(path: Path, projects_root: Path) -> bool:
-    """True for ``<projects_root>/<project>/memory/<name>.md`` exactly."""
-    if path.suffix != ".md" or path.parent.name != "memory":
+def is_memory_path(path: Path, projects_root: Path, memory_dir: Path | None = None) -> bool:
+    """True for ``<projects_root>/<project>/memory/<name>.md``, or ``<memory_dir>/<name>.md``.
+
+    Both rules take direct children only. ``memory_dir`` (from CC_MEMORY_CHECK_MEMORY_DIR)
+    must already be resolved; the written path's parent is resolved here, so a symlink on
+    either side still matches. The projects-root rule stays a literal comparison.
+    """
+    if path.suffix != ".md":
         return False
-    return path.parent.parent.parent == projects_root
+    if path.parent.name == "memory" and path.parent.parent.parent == projects_root:
+        return True
+    return memory_dir is not None and path.parent.resolve() == memory_dir
 
 
-def memory_writes(turn: list[dict], projects_root: Path) -> list[Path]:
+def memory_writes(turn: list[dict], projects_root: Path, memory_dir: Path | None = None) -> list[Path]:
     """Memory files written in this turn that still exist, deduplicated, first-seen order."""
     seen: list[Path] = []
     for rec in turn:
@@ -180,7 +189,7 @@ def memory_writes(turn: list[dict], projects_root: Path) -> list[Path]:
             if not isinstance(raw, str):
                 continue
             path = Path(raw)
-            if path in seen or not is_memory_path(path, projects_root) or not path.is_file():
+            if path in seen or not is_memory_path(path, projects_root, memory_dir) or not path.is_file():
                 continue
             seen.append(path)
     return seen
@@ -642,11 +651,16 @@ def main(
         return 0
     # Claude Code's own config-dir variable; its projects/ and our state/ live under it.
     claude_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")
-    state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check")
+    # Settings "env" values arrive unexpanded, so expand a leading "~" here.
+    projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects").expanduser()
+    state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check").expanduser()
     name = user_name(env)
     session_id, agent_id = "?", None
     try:
+        # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
+        # is_memory_path matches through symlinks (macOS /tmp is /private/tmp).
+        raw_memory_dir = env.get("CC_MEMORY_CHECK_MEMORY_DIR")
+        memory_dir = Path(raw_memory_dir).expanduser().resolve() if raw_memory_dir else None
         hook_input = json.loads(stdin.read())
         if not isinstance(hook_input, dict):
             return 0
@@ -654,7 +668,7 @@ def main(
         transcript, agent_id = resolve_transcript(hook_input)
         if transcript is None:
             return 0
-        _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+        _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
         with session_lock(lock_path(state_dir, session_id, agent_id), LOCK_WAIT) as acquired:
@@ -663,7 +677,7 @@ def main(
                 return 0
             # Re-read under the lock: an overlapping check may have just finished,
             # and the transcript may have grown while this one waited.
-            prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+            prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
             if not written:
                 return 0
             return _check(
