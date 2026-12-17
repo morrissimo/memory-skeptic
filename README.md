@@ -6,7 +6,7 @@ A cheap skeptic for Claude Code's memory: a hook that checks every memory write 
 
 Claude Code's auto-memory writes notes that outlive the conversation that produced them. A note that claims more than the conversation supports ("the user always wants X" from one remark), contradicts another note, or never makes it into the `MEMORY.md` index quietly misleads every future session. Claude is a poor judge of its own overclaims, because it wrote them.
 
-When Claude writes or edits a memory file (`~/.claude/projects/<project>/memory/*.md`), this hook asks Haiku to review it. Haiku sees the file, the recent conversation (including one-line summaries of the tool calls Claude made) and the other memory files in the same folder. It flags:
+When Claude writes or edits a memory file (`~/.claude/projects/<project>/memory/*.md`, or the folder you name in `CC_MEMORY_CHECK_MEMORY_DIR`), this hook asks Haiku to review it. Haiku sees the file, the recent conversation (including one-line summaries of the tool calls Claude made) and the other memory files in the same folder. It flags:
 
 - **overclaim:** the memory claims more than the conversation supports
 - **inconsistency:** it contradicts another memory file
@@ -18,46 +18,148 @@ It is silent unless something is wrong. In the main session it runs in the backg
 
 ## Requirements
 
-- macOS or Linux. The hook uses `fcntl` to stop overlapping checks of one session from clobbering each other; on Windows it would run without that lock, and Windows is untested.
+- macOS or Linux. Windows is untested; see [Windows](#windows).
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
 - The `claude` CLI, logged in. Haiku runs through `claude -p` on your existing Claude subscription, so no API key is needed. Each check is one short Haiku call, and only on turns that wrote memory.
+- `curl`, to download the script.
 
-The checker prompt currently refers to the user as "Robert".
+## Install
 
-## Setup
+Installing takes two steps: download one file at a release tag, then add a `hooks` block to a settings file. The settings file you pick decides the scope. Install at one scope only.
 
-1. Clone this repo and symlink the hook into place:
+### Step 1: download the script
 
-   ```bash
-   mkdir -p ~/.claude/hooks
-   ln -s "$PWD/hooks/memory_check.py" ~/.claude/hooks/memory_check.py
-   ```
+```bash
+curl -fsSL --create-dirs -o ~/.claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.1.0/hooks/memory_check.py
+```
 
-2. In `~/.claude/settings.json`, add this group under `hooks.Stop`:
+The script can live anywhere; `~/.claude/hooks/` is a convention. If you set `CLAUDE_CONFIG_DIR`, you may prefer `$CLAUDE_CONFIG_DIR/hooks/`. Wherever you put it, make the path in the settings command match.
 
-   ```json
-   {
-     "hooks": [
-       {
-         "type": "command",
-         "command": "uv run --no-project --script ~/.claude/hooks/memory_check.py",
-         "timeout": 120,
-         "asyncRewake": true
-       }
-     ]
-   }
-   ```
+### Step 2: add the settings block
 
-   Under `hooks.SubagentStop`, add the same group without `"asyncRewake": true`.
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command",
+          "command": "uv run --no-project --script ~/.claude/hooks/memory_check.py",
+          "timeout": 120, "asyncRewake": true } ] }
+    ],
+    "SubagentStop": [
+      { "hooks": [ { "type": "command",
+          "command": "uv run --no-project --script ~/.claude/hooks/memory_check.py",
+          "timeout": 120 } ] }
+    ]
+  }
+}
+```
 
-Back up `settings.json` before editing. To try it on a single session instead of everywhere, put the same `hooks` block in a separate JSON file and start Claude with `claude --settings <file>`.
+Pick one scope:
+
+| Scope | Script | Where the block goes | Then |
+| :- | :- | :- | :- |
+| **User-wide** | Step 1 | Merge into `~/.claude/settings.json` | — |
+| **Project, just me** | Step 1 | Merge into `<project>/.claude/settings.local.json` | — |
+| **One session** | Step 1 | Save the block as a file, for example `~/memory-skeptic-settings.json` | `claude --settings ~/memory-skeptic-settings.json` |
+| **Project, shared** | Download into the project instead (below) | Merge the shared block (below) into `<project>/.claude/settings.json` | Commit the script and the settings file |
+
+For the just-me and session scopes the script sits in `~/.claude/hooks/` but does nothing on its own: only a settings entry runs it.
+
+Back up a settings file before you edit it.
+
+### Shared project
+
+Every collaborator's clone needs the script at the same path, so commit it to the project. From the project root:
+
+```bash
+curl -fsSL --create-dirs -o .claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.1.0/hooks/memory_check.py
+```
+
+Then merge this block into `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command",
+          "command": "uv run --no-project --script \"${CLAUDE_PROJECT_DIR}\"/.claude/hooks/memory_check.py",
+          "timeout": 120, "asyncRewake": true } ] }
+    ],
+    "SubagentStop": [
+      { "hooks": [ { "type": "command",
+          "command": "uv run --no-project --script \"${CLAUDE_PROJECT_DIR}\"/.claude/hooks/memory_check.py",
+          "timeout": 120 } ] }
+    ]
+  }
+}
+```
+
+Claude Code runs hooks from project settings files only after you trust the project folder.
+
+### Install at one scope
+
+The user-wide, just-me and session blocks are identical, so if more than one is active the check still runs once. The shared-project command is different, so combining it with any other scope runs the check twice.
+
+### Updating
+
+Nothing updates itself. To update, re-run the download command with a newer tag. For a shared project, commit the new file.
+
+## Configuration
+
+Everything is optional; the defaults need no setup. Set a variable in your shell, in an `env` block in a settings file, or for one session with `claude --settings '{"env": {...}}'`.
+
+| Variable | Default | Purpose |
+| :- | :- | :- |
+| `CC_MEMORY_CHECK_USER_NAME` | `the user` | How the checker prompt and the findings refer to you |
+| `CC_MEMORY_CHECK_DISABLED` | unset | `1` or `true` (any case) makes the hook exit immediately |
+| `CC_MEMORY_CHECK_MEMORY_DIR` | unset | An extra memory folder to watch. See [Custom memory folder](#custom-memory-folder-automemorydirectory) |
+| `CC_MEMORY_CHECK_STATE_DIR` | `<config dir>/state/memory_check` | Log, round counters and lock files |
+| `CC_MEMORY_CHECK_PROJECTS_ROOT` | `<config dir>/projects` | Where the `<project>/memory/*.md` folders live |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's own variable. The hook reads it to find `<config dir>` |
+
+Notes:
+
+- Claude Code copies `env` values as written, without expanding `~` or `$HOME`. The hook expands a leading `~` itself in `CC_MEMORY_CHECK_MEMORY_DIR`, `CC_MEMORY_CHECK_STATE_DIR` and `CC_MEMORY_CHECK_PROJECTS_ROOT`, so `~/x` works in those three.
+- Claude Code reads `CLAUDE_CONFIG_DIR` from your shell, user settings or managed settings only. It ignores it in project and local settings.
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` removes `CLAUDE_CONFIG_DIR` from hook environments. If you set both, also set `CC_MEMORY_CHECK_PROJECTS_ROOT` and `CC_MEMORY_CHECK_STATE_DIR`; otherwise the hook looks in `~/.claude` and silently finds nothing.
+
+### Turning it off
+
+The hook reads `CC_MEMORY_CHECK_DISABLED` from its environment each time it runs, and it inherits that environment from Claude Code. Set the variable before you start the session. Whether editing a settings `env` block reaches a session that is already running is untested.
+
+| To turn off | Do this |
+| :- | :- |
+| This session | `CC_MEMORY_CHECK_DISABLED=1 claude` |
+| This session, without touching your shell | `claude --settings '{"env": {"CC_MEMORY_CHECK_DISABLED": "1"}}'` |
+| This project, just for you | Add `"env": {"CC_MEMORY_CHECK_DISABLED": "1"}` to `.claude/settings.local.json` |
+
+### Custom memory folder (`autoMemoryDirectory`)
+
+If you set Claude Code's `autoMemoryDirectory`, the hook can't see that setting. Set `CC_MEMORY_CHECK_MEMORY_DIR` to the same string, in the same settings file:
+
+```json
+{
+  "autoMemoryDirectory": "~/my-memory-dir",
+  "env": { "CC_MEMORY_CHECK_MEMORY_DIR": "~/my-memory-dir" }
+}
+```
+
+- The value must be an absolute path or start with `~/`, the same rule as `autoMemoryDirectory`.
+- The hook checks `.md` files directly in that folder, not in subfolders. Symlinks are resolved, so a path through a symlink still matches.
+- The default `<config dir>/projects/<project>/memory/` folders are still checked as well.
 
 ## Where to look
 
-- `~/.claude/state/memory_check/memory_check.log` has one line per check. The outcome is one of `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy` or `error:<type>`.
+- `memory_check.log` in the state directory (by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has one line per check. The outcome is one of `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy` or `error:<type>`.
 - Round counters and lock files live alongside it (`rounds-*.json`, `rounds-*.lock`) and are pruned after a day.
 
-Environment overrides: `CC_MEMORY_CHECK_PROJECTS_ROOT` (where memory folders live) and `CC_MEMORY_CHECK_STATE_DIR` (log and state).
+## Windows
+
+Windows is untested.
+
+- The hook uses `fcntl` to stop overlapping checks of one session from clobbering each other. On Windows it runs without that lock.
+- The settings command is shell form, which Claude Code runs in Git Bash on Windows, or in PowerShell when Git Bash isn't installed.
+- The `curl` command and the `~` paths have not been tried there.
 
 ## Development
 
@@ -66,6 +168,8 @@ uv run pytest
 ```
 
 The tests never call the real `claude` CLI; the Haiku call is replaced with a fake.
+
+To try a change in a real session, clone the repo and point the settings command at the clone's `hooks/memory_check.py`.
 
 ## License
 

@@ -108,3 +108,43 @@ def test_memory_writes_dedup_and_existing_only(tmp_path: Path) -> None:
         tool_use("Write", str(tmp_path / "other.md")),
     ]
     assert memory_writes(turn, tmp_path) == [kept]
+
+
+def test_memory_dir_env_detects_direct_children(tmp_path: Path) -> None:
+    projects, mem = tmp_path / "projects", (tmp_path / "custom-mem").resolve()
+    assert is_memory_path(mem / "a.md", projects, mem)
+    assert is_memory_path(mem / "MEMORY.md", projects, mem)
+    assert not is_memory_path(mem / "sub" / "a.md", projects, mem)
+    assert not is_memory_path(mem / "a.txt", projects, mem)
+    # memory_writes applies the same rule to a turn's tool calls.
+    (mem / "sub").mkdir(parents=True)
+    for f in (mem / "a.md", mem / "sub" / "b.md", mem / "c.txt"):
+        f.write_text("x")
+    turn = [tool_use("Write", str(f)) for f in (mem / "a.md", mem / "sub" / "b.md", mem / "c.txt")]
+    assert memory_writes(turn, projects, mem) == [mem / "a.md"]
+
+
+def test_memory_dir_env_keeps_default_rule(tmp_path: Path) -> None:
+    projects, mem = tmp_path / "projects", (tmp_path / "custom-mem").resolve()
+    assert is_memory_path(projects / "p" / "memory" / "a.md", projects, mem)
+
+
+def test_memory_dir_unset_unchanged(tmp_path: Path) -> None:
+    projects, mem = tmp_path / "projects", tmp_path / "custom-mem"
+    assert not is_memory_path(mem / "a.md", projects)
+    assert not is_memory_path(mem / "a.md", projects, None)
+    mem.mkdir()
+    (mem / "a.md").write_text("x")
+    assert memory_writes([tool_use("Write", str(mem / "a.md"))], projects) == []
+
+
+def test_memory_dir_unresolvable_path_does_not_raise(tmp_path: Path) -> None:
+    projects, mem = tmp_path / "projects", (tmp_path / "custom-mem").resolve()
+    mem.mkdir()
+    good = mem / "a.md"
+    good.write_text("x")
+    # A null byte makes Path.resolve raise ValueError.
+    bad = mem / "x\0y" / "b.md"
+    assert not is_memory_path(bad, projects, mem)
+    # One bad path in the turn doesn't stop the good write from being checked.
+    assert memory_writes([tool_use("Write", str(bad)), tool_use("Write", str(good))], projects, mem) == [good]

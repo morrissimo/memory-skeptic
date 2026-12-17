@@ -85,7 +85,9 @@ def iter_records_reversed(path: Path) -> Iterator[dict]:
             yield rec
 
 
-def scan_transcript(path: Path, projects_root: Path, budget: int) -> tuple[str | None, list[Path], list[dict]]:
+def scan_transcript(
+    path: Path, projects_root: Path, budget: int, memory_dir: Path | None = None
+) -> tuple[str | None, list[Path], list[dict]]:
     """(last prompt uuid, memory files written this turn, recent records oldest-first).
 
     Parses only the current turn unless it wrote memory; then keeps walking
@@ -102,7 +104,7 @@ def scan_transcript(path: Path, projects_root: Path, budget: int) -> tuple[str |
             break
         turn_rev.append(rec)
     turn = list(reversed(turn_rev[:-1] if prompt_uuid is not None else turn_rev))
-    written = memory_writes(turn, projects_root)
+    written = memory_writes(turn, projects_root, memory_dir)
     if not written:
         return prompt_uuid, [], []
     recent_rev = list(turn_rev)
@@ -155,14 +157,29 @@ def current_turn(records: list[dict]) -> tuple[str | None, list[dict]]:
     return None, records
 
 
-def is_memory_path(path: Path, projects_root: Path) -> bool:
-    """True for ``<projects_root>/<project>/memory/<name>.md`` exactly."""
-    if path.suffix != ".md" or path.parent.name != "memory":
+def is_memory_path(path: Path, projects_root: Path, memory_dir: Path | None = None) -> bool:
+    """True for ``<projects_root>/<project>/memory/<name>.md``, or ``<memory_dir>/<name>.md``.
+
+    Both rules take direct children only. ``memory_dir`` (from CC_MEMORY_CHECK_MEMORY_DIR)
+    must already be resolved; the written path's parent is resolved here, so a symlink on
+    either side still matches. The projects-root rule stays a literal comparison.
+    """
+    if path.suffix != ".md":
         return False
-    return path.parent.parent.parent == projects_root
+    if path.parent.name == "memory" and path.parent.parent.parent == projects_root:
+        return True
+    if memory_dir is None:
+        return False
+    try:
+        parent = path.parent.resolve()
+    except (OSError, ValueError, RuntimeError):
+        # e.g. a null byte or a symlink loop: compare as written, so one bad path
+        # can't abort the check of the turn's other writes.
+        parent = path.parent
+    return parent == memory_dir
 
 
-def memory_writes(turn: list[dict], projects_root: Path) -> list[Path]:
+def memory_writes(turn: list[dict], projects_root: Path, memory_dir: Path | None = None) -> list[Path]:
     """Memory files written in this turn that still exist, deduplicated, first-seen order."""
     seen: list[Path] = []
     for rec in turn:
@@ -180,7 +197,7 @@ def memory_writes(turn: list[dict], projects_root: Path) -> list[Path]:
             if not isinstance(raw, str):
                 continue
             path = Path(raw)
-            if path in seen or not is_memory_path(path, projects_root) or not path.is_file():
+            if path in seen or not is_memory_path(path, projects_root, memory_dir) or not path.is_file():
                 continue
             seen.append(path)
     return seen
@@ -425,16 +442,34 @@ def index_findings(written: list[Path]) -> list[dict]:
     return findings
 
 
+USER_NAME_ENV = "CC_MEMORY_CHECK_USER_NAME"
+DEFAULT_USER_NAME = "the user"
+
+
+def user_name(env: Mapping[str, str]) -> str:
+    """How prompts and findings refer to the person: the env value on one line, or "the user"."""
+    # split()/join trims the ends and collapses newlines and runs of whitespace.
+    return " ".join(env.get(USER_NAME_ENV, "").split()) or DEFAULT_USER_NAME
+
+
+def _with_name(template: str, name: str) -> str:
+    """Fill the ``{user_name}`` placeholder.
+
+    Not ``str.format``: the prompt contains literal JSON braces, which it would reject.
+    """
+    return template.replace("{user_name}", name)
+
+
 PROMPT_INSTRUCTIONS = """\
 You are auditing long-term memory notes that an AI assistant (Claude) just wrote \
-about its user, Robert. Future sessions will read these notes and believe them. \
+about the person it works with, referred to below as {user_name}. Future sessions will read these notes and believe them. \
 Your job is to catch anything that would make a future session believe something \
 false, overstated, or contradictory.
 
 Check each WRITTEN MEMORY for:
 - overclaim: claims broader, stronger, more certain, or more permanent than the \
 RECENT CONVERSATION supports (e.g. "always" from a single remark, inferred \
-preferences stated as fact, Claude's own guesses attributed to Robert).
+preferences stated as fact, Claude's own guesses attributed to {user_name}).
 - inconsistency: contradicts another memory file shown under SIBLING MEMORIES. \
 Sibling contents may be truncated to fit; ALL FILES lists every file in the \
 directory. Never report a file as missing or unindexed (that is checked separately).
@@ -448,7 +483,7 @@ about a file as unsupported when an action shows the assistant wrote it.
 
 Report only issues that would mislead a future session. Report nothing for style, \
 wording, formatting, or length. If the conversation shown does not cover a claim, \
-judge whether the claim is plausibly something Robert said; do not flag a claim \
+judge whether the claim is plausibly something {user_name} said; do not flag a claim \
 merely because the excerpt is short.
 
 Reply with JSON only, no prose:
@@ -464,9 +499,10 @@ def build_prompt(
     listing: list[str],
     conversation: str,
     previous_findings: list[dict],
+    name: str = DEFAULT_USER_NAME,
 ) -> str:
-    """Assemble the checker prompt for Haiku."""
-    parts = [PROMPT_INSTRUCTIONS]
+    """Assemble the checker prompt for Haiku; ``name`` is how it refers to the person."""
+    parts = [_with_name(PROMPT_INSTRUCTIONS, name)]
     parts.append("=== WRITTEN MEMORY (check these) ===")
     for path, body in written.items():
         parts.append(f"--- {path} ---\n{body}")
@@ -508,8 +544,8 @@ def parse_findings(text: str) -> list[dict] | None:
     ]
 
 
-def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str:
-    """The block reason Claude (and Robert) will see."""
+def format_reason(findings: list[dict], round_no: int, is_subagent: bool, name: str = DEFAULT_USER_NAME) -> str:
+    """The block reason Claude (and the person, called ``name``) will see."""
     n = len(findings)
     lines = [f"memory check (round {round_no}/{MAX_ROUNDS}): {n} issue{'s' if n != 1 else ''}"]
     for f in findings:
@@ -521,21 +557,23 @@ def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str
             line += f" Suggestion: {f['suggestion']}"
         lines.append(line)
     if is_subagent:
-        lines.append(
+        closing = (
             "Fix the memory or say why it stands, and include these findings and what you "
-            "did in your final report so the parent session can relay them to Robert."
+            "did in your final report so the parent session can relay them to {user_name}."
         )
     else:
-        lines.append(
-            "Explain each finding to Robert in plain words — through the channel he is using "
+        closing = (
+            "Explain each finding to {user_name} in plain words — through the channel they are using "
             "(e.g. a messaging plugin's reply tool) if this turn came from one — then fix the memory "
             "or say why it stands."
         )
+    lines.append(_with_name(closing, name))
     return "\n".join(lines)
 
 
 CHILD_TIMEOUT = 90
 CHILD_ENV = "CC_MEMORY_CHECK_CHILD"
+DISABLED_ENV = "CC_MEMORY_CHECK_DISABLED"
 HAIKU_COMMAND = [
     "claude",
     "-p",
@@ -587,6 +625,18 @@ def resolve_transcript(hook_input: dict) -> tuple[Path | None, str | None]:
     return None, agent_id
 
 
+def _expand(path: Path) -> Path:
+    """Expand a leading ``~``; a ``~user`` naming no known user is left as written.
+
+    ``Path.expanduser`` raises RuntimeError in that case, and a path variable with a
+    typo must not crash the hook on every stop.
+    """
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        return path
+
+
 def log(state_dir: Path, now: float, session_id: str, agent_id: str | None, outcome: str) -> None:
     """Append one tab-separated line to the hook log; never raises."""
     try:
@@ -616,11 +666,21 @@ def main(
     stderr = stderr if stderr is not None else sys.stderr
     if env.get(CHILD_ENV) == "1":
         return 0
-    claude_dir = Path.home() / ".claude"
-    projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")
-    state_dir = Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check")
+    # Per-session off switch: checked before stdin is read, so nothing is logged or written.
+    if env.get(DISABLED_ENV, "").lower() in ("1", "true"):
+        return 0
+    # Claude Code's own config-dir variable; its projects/ and our state/ live under it.
+    claude_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    # Settings "env" values arrive unexpanded, so expand a leading "~" here.
+    projects_root = _expand(Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects"))
+    state_dir = _expand(Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check"))
+    name = user_name(env)
     session_id, agent_id = "?", None
     try:
+        # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
+        # is_memory_path matches through symlinks (macOS /tmp is /private/tmp).
+        raw_memory_dir = env.get("CC_MEMORY_CHECK_MEMORY_DIR")
+        memory_dir = _expand(Path(raw_memory_dir)).resolve() if raw_memory_dir else None
         hook_input = json.loads(stdin.read())
         if not isinstance(hook_input, dict):
             return 0
@@ -628,7 +688,7 @@ def main(
         transcript, agent_id = resolve_transcript(hook_input)
         if transcript is None:
             return 0
-        _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+        _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
         with session_lock(lock_path(state_dir, session_id, agent_id), LOCK_WAIT) as acquired:
@@ -637,10 +697,12 @@ def main(
                 return 0
             # Re-read under the lock: an overlapping check may have just finished,
             # and the transcript may have grown while this one waited.
-            prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET)
+            prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
             if not written:
                 return 0
-            return _check(written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr)
+            return _check(
+                written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr, name
+            )
     except Exception as exc:  # never break the session
         log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
         return 0
@@ -657,6 +719,7 @@ def _check(
     runner: Callable[[str, Path], str],
     stdout: TextIO,
     stderr: TextIO,
+    name: str,
 ) -> int:
     """Check this turn's memory writes and report findings; the caller holds the session lock."""
     rpath = rounds_path(state_dir, session_id, agent_id)
@@ -673,7 +736,7 @@ def _check(
         siblings.update(read_siblings(memory_dir, set(written), remaining))
         listing.extend(str(f) for f in sorted(memory_dir.glob("*.md")))
     prompt = build_prompt(
-        bodies, siblings, listing, conversation_text(records, CONVERSATION_BUDGET), rounds["last_findings"]
+        bodies, siblings, listing, conversation_text(records, CONVERSATION_BUDGET), rounds["last_findings"], name
     )
 
     # Index problems are checked in Python (certain); Haiku judges the rest.
@@ -691,7 +754,7 @@ def _check(
     rounds["rounds"] += 1
     rounds["last_findings"] = findings
     save_rounds(rpath, rounds)
-    reason = format_reason(findings, rounds["rounds"], is_subagent=agent_id is not None)
+    reason = format_reason(findings, rounds["rounds"], is_subagent=agent_id is not None, name=name)
     log(state_dir, now, session_id, agent_id, f"issues:{len(findings)}")
     prune_rounds(state_dir, now)
     if agent_id is not None:

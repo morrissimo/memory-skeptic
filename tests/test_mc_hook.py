@@ -55,7 +55,7 @@ def write_transcript(path: Path, prompt_uuid: str, written: list[Path]) -> None:
     path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
 
 
-def memory_file(tmp_path: Path, name: str = "m.md", body: str = "Robert always wants tabs") -> Path:
+def memory_file(tmp_path: Path, name: str = "m.md", body: str = "Pat always wants tabs") -> Path:
     """Create a memory file, properly indexed in MEMORY.md, under the temp projects root."""
     mem = tmp_path / "projects" / "proj" / "memory"
     mem.mkdir(parents=True, exist_ok=True)
@@ -91,6 +91,27 @@ def test_child_env_guard_silent(tmp_path: Path, env: dict[str, str]) -> None:
     assert runner.prompts == []
 
 
+@pytest.mark.parametrize("value", ["1", "true", "TRUE"])
+def test_disabled_env_exits_silently(tmp_path: Path, env: dict[str, str], value: str) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_DISABLED": value}, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert not Path(env["CC_MEMORY_CHECK_STATE_DIR"]).exists()
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false"])
+def test_disabled_env_falsey_values_still_run(tmp_path: Path, env: dict[str, str], value: str | None) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    run_env = env if value is None else {**env, "CC_MEMORY_CHECK_DISABLED": value}
+    code, _, _ = run(stop_input(t), run_env, runner)
+    assert code == 2
+    assert len(runner.prompts) == 1
+
+
 def test_no_memory_writes_silent_and_runner_not_called(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [tmp_path / "not-memory.md"])
@@ -105,9 +126,117 @@ def test_clean_findings_silent_and_logged(tmp_path: Path, env: dict[str, str]) -
     write_transcript(t, "p1", [memory_file(tmp_path)])
     runner = FakeRunner(CLEAN)
     assert run(stop_input(t), env, runner) == (0, "", "")
-    assert "Robert always wants tabs" in runner.prompts[0]
+    assert "Pat always wants tabs" in runner.prompts[0]
     assert "please remember I like tabs" in runner.prompts[0]
     assert "\tclean" in log_text(env)
+
+
+def test_user_name_env_reaches_prompt_and_reason(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    _, _, err = run(stop_input(t), {**env, "CC_MEMORY_CHECK_USER_NAME": "Ada"}, runner)
+    assert "Ada" in runner.prompts[0]
+    assert "Explain each finding to Ada" in err
+
+
+def test_config_dir_env_moves_defaults(tmp_path: Path) -> None:
+    config = tmp_path / "cfg"
+    mem = config / "projects" / "p" / "memory"
+    mem.mkdir(parents=True)
+    m = mem / "m.md"
+    m.write_text("Pat always wants tabs")
+    (mem / "MEMORY.md").write_text("- [M](m.md) — test\n")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [m])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {"CLAUDE_CONFIG_DIR": str(config)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    assert "\tclean" in (config / "state" / "memory_check" / "memory_check.log").read_text()
+
+
+def test_explicit_overrides_beat_config_dir(tmp_path: Path, env: dict[str, str]) -> None:
+    config = tmp_path / "cfg"
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {**env, "CLAUDE_CONFIG_DIR": str(config)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    assert "\tclean" in log_text(env)
+    assert not config.exists()
+
+
+def custom_memory_file(mem: Path) -> Path:
+    """Create an indexed memory file directly in a custom (autoMemoryDirectory-style) folder."""
+    mem.mkdir(parents=True, exist_ok=True)
+    f = mem / "m.md"
+    f.write_text("Pat always wants tabs")
+    (mem / "MEMORY.md").write_text("- [M](m.md) — test\n")
+    return f
+
+
+@pytest.mark.parametrize("env_names_link", [True, False])
+def test_memory_dir_env_matches_through_symlink(tmp_path: Path, env: dict[str, str], env_names_link: bool) -> None:
+    real = tmp_path / "real-mem"
+    link = tmp_path / "link-mem"
+    custom_memory_file(real)
+    link.symlink_to(real, target_is_directory=True)
+    # One side names the symlink, the other the real directory.
+    env_dir, written_dir = (link, real) if env_names_link else (real, link)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [written_dir / "m.md"])
+    runner = FakeRunner(CLEAN)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_MEMORY_DIR": str(env_dir)}, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+
+
+def test_memory_dir_env_expands_tilde(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Path.expanduser reads HOME, so point it at the temp dir.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Run from the temp dir, so an unexpanded "~" would create tmp_path/"~" rather than litter the repo.
+    monkeypatch.chdir(tmp_path)
+    custom_memory_file(tmp_path / "my-mem")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [tmp_path / "my-mem" / "m.md"])
+    runner = FakeRunner(CLEAN)
+    tilde_env = {
+        "CC_MEMORY_CHECK_MEMORY_DIR": "~/my-mem",
+        "CC_MEMORY_CHECK_PROJECTS_ROOT": "~/projects",
+        "CC_MEMORY_CHECK_STATE_DIR": "~/state",
+    }
+    assert run(stop_input(t), tilde_env, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
+    # The state dir's "~" expanded too: the log is under HOME, not in a literal "~" folder.
+    assert "\tclean" in (tmp_path / "state" / "memory_check.log").read_text()
+    assert not (tmp_path / "~").exists()
+
+
+@pytest.mark.parametrize(
+    "var", ["CC_MEMORY_CHECK_STATE_DIR", "CC_MEMORY_CHECK_PROJECTS_ROOT", "CC_MEMORY_CHECK_MEMORY_DIR"]
+)
+def test_unexpandable_tilde_user_does_not_crash(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    # Any path the fallback leaves unexpanded is relative, so keep it inside the temp dir.
+    monkeypatch.chdir(tmp_path)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    # A "~name" prefix naming no real user makes Path.expanduser raise RuntimeError.
+    code, _, _ = run(stop_input(t), {**env, var: "~nosuchuser_zz_memcheck/x"}, runner)
+    assert code == 0
+
+
+def test_projects_root_env_expands_tilde(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    t = tmp_path / "t.jsonl"
+    # memory_file writes under tmp_path/projects/proj/memory/, the default projects-root shape.
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    tilde_env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": "~/projects", "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "state")}
+    assert run(stop_input(t), tilde_env, runner) == (0, "", "")
+    assert len(runner.prompts) == 1
 
 
 def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, str]) -> None:
