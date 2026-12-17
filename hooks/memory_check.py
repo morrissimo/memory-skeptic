@@ -536,6 +536,7 @@ def format_reason(findings: list[dict], round_no: int, is_subagent: bool) -> str
 
 CHILD_TIMEOUT = 90
 CHILD_ENV = "CC_MEMORY_CHECK_CHILD"
+DISABLED_ENV = "CC_MEMORY_CHECK_DISABLED"
 HAIKU_COMMAND = [
     "claude",
     "-p",
@@ -615,6 +616,9 @@ def main(
     """
     stderr = stderr if stderr is not None else sys.stderr
     if env.get(CHILD_ENV) == "1":
+        return 0
+    # Per-session off switch: checked before stdin is read, so nothing is logged or written.
+    if env.get(DISABLED_ENV, "").lower() in ("1", "true"):
         return 0
     claude_dir = Path.home() / ".claude"
     projects_root = Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects")

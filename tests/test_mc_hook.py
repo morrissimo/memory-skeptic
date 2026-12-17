@@ -91,6 +91,27 @@ def test_child_env_guard_silent(tmp_path: Path, env: dict[str, str]) -> None:
     assert runner.prompts == []
 
 
+@pytest.mark.parametrize("value", ["1", "true", "TRUE"])
+def test_disabled_env_exits_silently(tmp_path: Path, env: dict[str, str], value: str) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_DISABLED": value}, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert not Path(env["CC_MEMORY_CHECK_STATE_DIR"]).exists()
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false"])
+def test_disabled_env_falsey_values_still_run(tmp_path: Path, env: dict[str, str], value: str | None) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    run_env = env if value is None else {**env, "CC_MEMORY_CHECK_DISABLED": value}
+    code, _, _ = run(stop_input(t), run_env, runner)
+    assert code == 2
+    assert len(runner.prompts) == 1
+
+
 def test_no_memory_writes_silent_and_runner_not_called(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [tmp_path / "not-memory.md"])
