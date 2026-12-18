@@ -6,9 +6,11 @@ import os
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import memory_check
 from memory_check import MAX_ROUNDS, main, resolve_transcript
 
 REPO = Path(__file__).resolve().parent.parent
@@ -148,12 +150,10 @@ def test_runner_failure_after_start_logs_error(tmp_path: Path, env: dict[str, st
 def test_writes_gone_on_rescan_logs_no_writes(
     tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import memory_check
-
     real = memory_check.scan_transcript
     calls: list[int] = []
 
-    def first_only(*args, **kwargs):
+    def first_only(*args: Any, **kwargs: Any) -> tuple[str | None, list[Path], list[dict]]:
         """Return the real scan the first time, then a scan with no memory writes."""
         calls.append(1)
         if len(calls) == 1:

@@ -9,7 +9,7 @@ import pytest
 
 import memory_check
 from memory_check import lock_path, prune_rounds, rounds_path
-from test_mc_hook import ISSUE, FakeRunner, env, log_text, memory_file, run, stop_input, write_transcript  # noqa: F401
+from test_mc_hook import ISSUE, FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
 
 
 def hold_lock(env: dict[str, str], session_id: str = "s1") -> int:
@@ -58,7 +58,8 @@ def test_busy_session_gives_up_after_wait(setup: dict, monkeypatch: pytest.Monke
         os.close(fd)
     assert (code, out, err) == (0, "", "")
     assert runner.prompts == []
-    assert "busy" in log_text(setup["env"])
+    # "start" must be logged before waiting on the lock, so a check killed while waiting still shows.
+    assert outcomes(setup["env"]) == ["start", "busy"]
 
 
 def test_waiting_check_runs_once_lock_is_released(setup: dict, monkeypatch: pytest.MonkeyPatch) -> None:
