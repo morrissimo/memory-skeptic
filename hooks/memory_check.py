@@ -691,6 +691,9 @@ def main(
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
+        # From here on every path logs an outcome line, so a "start" with no outcome
+        # after it marks a check that was killed from outside (issue #12).
+        log(state_dir, now, session_id, agent_id, "start")
         with session_lock(lock_path(state_dir, session_id, agent_id), LOCK_WAIT) as acquired:
             if not acquired:
                 log(state_dir, now, session_id, agent_id, "busy")
@@ -699,6 +702,7 @@ def main(
             # and the transcript may have grown while this one waited.
             prompt_uuid, written, records = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
             if not written:
+                log(state_dir, now, session_id, agent_id, "no writes")
                 return 0
             return _check(
                 written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr, name
