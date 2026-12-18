@@ -121,6 +121,54 @@ def test_no_memory_writes_silent_and_runner_not_called(tmp_path: Path, env: dict
     assert log_text(env) == ""
 
 
+def outcomes(env: dict[str, str]) -> list[str]:
+    """The outcome column of each log line, in order."""
+    return [line.split("\t")[3] for line in log_text(env).splitlines()]
+
+
+@pytest.mark.parametrize(("reply", "outcome"), [(CLEAN, "clean"), (ISSUE, "issues:1")])
+def test_start_logged_before_outcome(tmp_path: Path, env: dict[str, str], reply: str, outcome: str) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    run(stop_input(t), env, FakeRunner(reply))
+    assert outcomes(env) == ["start", outcome]
+
+
+def test_runner_failure_after_start_logs_error(tmp_path: Path, env: dict[str, str]) -> None:
+    def boom(prompt: str, cwd: Path) -> str:
+        raise subprocess.TimeoutExpired("claude", 90)
+
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    out, err = io.StringIO(), io.StringIO()
+    assert main(io.StringIO(json.dumps(stop_input(t))), out, env, 1_000_000.0, boom, stderr=err) == 0
+    assert outcomes(env) == ["start", "error:TimeoutExpired"]
+
+
+def test_writes_gone_on_rescan_logs_no_writes(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import memory_check
+
+    real = memory_check.scan_transcript
+    calls: list[int] = []
+
+    def first_only(*args, **kwargs):
+        """Return the real scan the first time, then a scan with no memory writes."""
+        calls.append(1)
+        if len(calls) == 1:
+            return real(*args, **kwargs)
+        return None, [], []
+
+    monkeypatch.setattr(memory_check, "scan_transcript", first_only)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["start", "no writes"]
+
+
 def test_clean_findings_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])

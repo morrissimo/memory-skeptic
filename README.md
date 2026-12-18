@@ -150,7 +150,7 @@ If you set Claude Code's `autoMemoryDirectory`, the hook can't see that setting.
 
 ## Where to look
 
-- `memory_check.log` in the state directory (by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has one line per check. The outcome is one of `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy` or `error:<type>`.
+- `memory_check.log` in the state directory (by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has a `start` line when a check finds memory writes, then an outcome line: `clean`, `issues:<n>`, `unparseable`, `cap reached`, `busy`, `no writes` or `error:<type>`. Both lines carry the check's start time. A `start` with no outcome after it for the same session means the check was killed before it finished.
 - Round counters and lock files live alongside it (`rounds-*.json`, `rounds-*.lock`) and are pruned after a day.
 
 ## Windows
