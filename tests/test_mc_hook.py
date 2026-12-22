@@ -409,3 +409,14 @@ def test_cli_end_to_end_with_fake_claude(tmp_path: Path, env: dict[str, str]) ->
     assert proc.returncode == 2, proc.stderr
     assert proc.stdout == ""
     assert "round 1/5" in proc.stderr
+
+
+def test_huge_written_memory_is_truncated_in_prompt(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 50_000)])
+    runner = FakeRunner(CLEAN)
+    run(stop_input(t), env, runner)
+    [prompt] = runner.prompts
+    assert len(prompt) < 50_000
+    assert "[truncated: only the first 10000 characters of this file are shown]" in prompt
+    assert "Q" * 10_001 not in prompt
