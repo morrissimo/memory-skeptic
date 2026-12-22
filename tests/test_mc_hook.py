@@ -420,3 +420,21 @@ def test_huge_written_memory_is_truncated_in_prompt(tmp_path: Path, env: dict[st
     assert len(prompt) < 50_000
     assert "[truncated: only the first 10000 characters of this file are shown]" in prompt
     assert "Q" * 10_001 not in prompt
+
+
+def test_stop_without_transcript_path_logs_no_transcript(env: dict[str, str]) -> None:
+    hook_input = {"session_id": "s1", "hook_event_name": "Stop", "stop_hook_active": False}
+    runner = FakeRunner(ISSUE)
+    assert run(hook_input, env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["no transcript"]
+    assert log_text(env).split("\t")[1:3] == ["s1", "main"]
+
+
+def test_subagent_without_transcript_logs_no_transcript(env: dict[str, str]) -> None:
+    hook_input = {"session_id": "s1", "hook_event_name": "SubagentStop", "agent_id": "a7"}
+    runner = FakeRunner(ISSUE)
+    assert run(hook_input, env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["no transcript"]
+    assert log_text(env).split("\t")[1:3] == ["s1", "a7"]

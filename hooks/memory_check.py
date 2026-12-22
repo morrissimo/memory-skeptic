@@ -669,12 +669,55 @@ def _expand(path: Path) -> Path:
         return path
 
 
+LOG_NAME = "memory_check.log"
+LOG_ROTATED_NAME = "memory_check.log.1"
+LOG_MAX_BYTES_ENV = "CC_MEMORY_CHECK_LOG_MAX_BYTES"
+DEFAULT_LOG_MAX_BYTES = 1_000_000
+
+
+def log_max_bytes(env: Mapping[str, str]) -> int:
+    """Log size that triggers rotation: the env value if it's an integer >= 0, else the default.
+
+    0 turns rotation off.
+    """
+    try:
+        value = int(env.get(LOG_MAX_BYTES_ENV, ""))
+    except ValueError:
+        return DEFAULT_LOG_MAX_BYTES
+    return value if value >= 0 else DEFAULT_LOG_MAX_BYTES
+
+
+def rotate_log(state_dir: Path, max_bytes: int) -> None:
+    """Rename a log larger than ``max_bytes`` to ``memory_check.log.1``; never raises OSError.
+
+    Creates nothing unless the log is already over the limit. The size is re-read under a
+    non-blocking lock so two overlapping checks can't both rotate, the second one
+    discarding the history by renaming a fresh log over ``.log.1``.
+    """
+    if max_bytes <= 0:
+        return
+    path = state_dir / LOG_NAME
+    try:
+        if path.stat().st_size <= max_bytes:
+            return
+        fd = os.open(state_dir / (LOG_NAME + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if path.stat().st_size > max_bytes:  # re-check: another check may have rotated
+                os.replace(path, state_dir / LOG_ROTATED_NAME)
+        finally:
+            os.close(fd)  # closing releases the flock
+    except OSError:  # includes BlockingIOError (someone else is rotating) and a missing log
+        return
+
+
 def log(state_dir: Path, now: float, session_id: str, agent_id: str | None, outcome: str) -> None:
     """Append one tab-separated line to the hook log; never raises."""
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
-        with (state_dir / "memory_check.log").open("a", encoding="utf-8") as f:
+        with (state_dir / LOG_NAME).open("a", encoding="utf-8") as f:
             f.write(f"{stamp}\t{session_id}\t{agent_id or 'main'}\t{outcome}\n")
     except Exception:
         pass
@@ -709,6 +752,7 @@ def main(
     name = user_name(env)
     session_id, agent_id = "?", None
     try:
+        rotate_log(state_dir, log_max_bytes(env))
         # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
         # is_memory_path matches through symlinks (macOS /tmp is /private/tmp).
         raw_memory_dir = env.get("CC_MEMORY_CHECK_MEMORY_DIR")
@@ -719,6 +763,7 @@ def main(
         session_id = str(hook_input.get("session_id") or "?")
         transcript, agent_id = resolve_transcript(hook_input)
         if transcript is None:
+            log(state_dir, now, session_id, agent_id, "no transcript")
             return 0
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
