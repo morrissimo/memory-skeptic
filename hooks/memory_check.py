@@ -309,6 +309,8 @@ def session_lock(path: Path, wait: float) -> Iterator[bool]:
 
 CONVERSATION_BUDGET = 30_000
 SIBLINGS_BUDGET = 20_000
+WRITTEN_FILE_BUDGET = 10_000
+WRITTEN_BUDGET = 30_000
 CATEGORIES = ("overclaim", "inconsistency", "index", "staleness")
 
 
@@ -389,6 +391,33 @@ def read_siblings(memory_dir: Path, exclude: set[Path], budget: int) -> dict[Pat
         if used + len(body) > budget:
             continue
         out[f] = body
+        used += len(body)
+    return out
+
+
+def read_written(written: list[Path], per_file: int, total: int) -> dict[Path, str]:
+    """This turn's written memory files, in order, each cut to fit the budgets.
+
+    Each file gets ``min(per_file, what is left of total)`` characters. A longer
+    file keeps its head plus a ``[truncated: …]`` line; a file with nothing left
+    is not opened and is shown only as a marker. Markers don't count toward
+    the budgets. Read errors propagate, as before.
+    """
+    out: dict[Path, str] = {}
+    used = 0
+    for path in written:
+        allowance = min(per_file, total - used)
+        if allowance <= 0:
+            out[path] = "[truncated: this file is not shown]"
+            continue
+        with path.open(encoding="utf-8", errors="replace") as f:
+            # One extra character tells "exactly allowance" apart from "longer".
+            body = f.read(allowance + 1)
+        if len(body) > allowance:
+            body = body[:allowance]
+            out[path] = f"{body}\n[truncated: only the first {allowance} characters of this file are shown]"
+        else:
+            out[path] = body
         used += len(body)
     return out
 
@@ -480,6 +509,9 @@ In RECENT CONVERSATION, "ASSISTANT ACTION:" lines are tool calls the assistant \
 actually made (tool name plus file path or command; contents omitted). A Write or \
 Edit to a path is evidence that file was created or changed; do not report a claim \
 about a file as unsupported when an action shows the assistant wrote it.
+
+A WRITTEN MEMORY ending in a "[truncated: …]" line was cut to fit. Judge only the \
+text shown; do not report the truncation or guess at the rest.
 
 Report only issues that would mislead a future session. Report nothing for style, \
 wording, formatting, or length. If the conversation shown does not cover a claim, \
@@ -732,7 +764,7 @@ def _check(
         log(state_dir, now, session_id, agent_id, "cap reached")
         return 0
 
-    bodies = {p: p.read_text(encoding="utf-8", errors="replace") for p in written}
+    bodies = read_written(written, WRITTEN_FILE_BUDGET, WRITTEN_BUDGET)
     siblings: dict[Path, str] = {}
     listing: list[str] = []
     for memory_dir in dict.fromkeys(p.parent for p in written):

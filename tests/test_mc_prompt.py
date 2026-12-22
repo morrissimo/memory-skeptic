@@ -3,11 +3,15 @@
 from pathlib import Path
 
 from memory_check import (
+    PROMPT_INSTRUCTIONS,
+    WRITTEN_BUDGET,
+    WRITTEN_FILE_BUDGET,
     build_prompt,
     conversation_text,
     format_reason,
     parse_findings,
     read_siblings,
+    read_written,
     user_name,
 )
 
@@ -182,3 +186,63 @@ def test_prompt_keeps_json_example() -> None:
     for p in (_prompt(), _prompt("Ada")):
         assert '{"issues": []}' in p
         assert "{user_name}" not in p
+
+
+def _md(tmp_path: Path, name: str, body: str) -> Path:
+    """Write a memory file with ``body`` and return its path."""
+    f = tmp_path / name
+    f.write_text(body)
+    return f
+
+
+def test_written_budgets_match_design() -> None:
+    assert (WRITTEN_FILE_BUDGET, WRITTEN_BUDGET) == (10_000, 30_000)
+
+
+def test_read_written_small_file_unchanged(tmp_path: Path) -> None:
+    f = _md(tmp_path, "a.md", "Pat likes tabs")
+    assert read_written([f], 100, 1_000) == {f: "Pat likes tabs"}
+
+
+def test_read_written_exact_per_file_has_no_marker(tmp_path: Path) -> None:
+    f = _md(tmp_path, "a.md", "x" * 10)
+    assert read_written([f], 10, 1_000) == {f: "x" * 10}
+
+
+def test_read_written_one_over_per_file_keeps_head_plus_marker(tmp_path: Path) -> None:
+    f = _md(tmp_path, "a.md", "x" * 10 + "Z")
+    out = read_written([f], 10, 1_000)
+    assert out == {f: "x" * 10 + "\n[truncated: only the first 10 characters of this file are shown]"}
+
+
+def test_read_written_total_budget_cuts_then_hides(tmp_path: Path) -> None:
+    a = _md(tmp_path, "a.md", "a" * 8)
+    b = _md(tmp_path, "b.md", "b" * 8)
+    # Never created: a file with no allowance left must not be opened at all.
+    c = tmp_path / "c.md"
+    out = read_written([a, b, c], 8, 12)
+    assert list(out) == [a, b, c]
+    assert out[a] == "a" * 8
+    assert out[b] == "b" * 4 + "\n[truncated: only the first 4 characters of this file are shown]"
+    assert out[c] == "[truncated: this file is not shown]"
+
+
+def test_read_written_marker_not_counted_against_total(tmp_path: Path) -> None:
+    a = _md(tmp_path, "a.md", "a" * 20)
+    b = _md(tmp_path, "b.md", "b" * 5)
+    out = read_written([a, b], 10, 15)
+    assert out[a].startswith("a" * 10 + "\n[truncated:")
+    assert out[b] == "b" * 5
+
+
+def test_read_written_decodes_bad_utf8_as_replacement(tmp_path: Path) -> None:
+    f = tmp_path / "a.md"
+    f.write_bytes(b"ok \xff")
+    assert read_written([f], 100, 1_000) == {f: "ok \ufffd"}
+
+
+def test_prompt_shows_truncated_body_and_instructions_explain_it(tmp_path: Path) -> None:
+    f = _md(tmp_path, "a.md", "y" * 50)
+    bodies = read_written([f], 20, 1_000)
+    assert "[truncated:" in build_prompt(bodies, {}, [], "", [])
+    assert "[truncated" in PROMPT_INSTRUCTIONS
