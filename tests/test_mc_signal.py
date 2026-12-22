@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import memory_check
 from memory_check import Terminated, rounds_path
 from test_mc_hook import HOOK, FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
 from test_mc_lock import hold_lock, lock_is_free
@@ -59,6 +60,44 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def test_terminated_is_not_an_exception() -> None:
+    # Otherwise the file's `except Exception` clauses (log, main) would swallow it.
+    assert not issubclass(Terminated, Exception)
+
+
+def test_terminated_while_logging_start_still_logs_killed(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    real_open = Path.open
+    raised: list[Path] = []
+
+    def open_once_terminated(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        """Raise Terminated on the first append to the log (the "start" line), else open normally."""
+        if self.name == memory_check.LOG_NAME and mode == "a" and not raised:
+            raised.append(self)
+            raise Terminated(signal.SIGTERM)
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_once_terminated)
+    runner = FakeRunner()
+    assert run(stop_input(t), env, runner) == (0, "", "")
+    assert raised, "the log was never opened for append"
+    assert runner.prompts == []
+    # log() must not swallow Terminated: the start line is lost, the killed line is written.
+    assert outcomes(env) == ["killed:SIGTERM"]
+
+
+def test_handler_ignores_further_sigterms_then_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, object]] = []
+    monkeypatch.setattr(memory_check.signal, "signal", lambda signum, handler: calls.append((signum, handler)))
+    with pytest.raises(Terminated) as info:
+        memory_check._on_terminate(signal.SIGTERM, None)
+    assert info.value.signum == signal.SIGTERM
+    assert calls == [(signal.SIGTERM, signal.SIG_IGN)]
+
+
 def test_terminated_in_runner_logs_killed(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])
@@ -87,18 +126,24 @@ def test_sigterm_during_haiku_call_kills_child(tmp_path: Path, env: dict[str, st
     write_transcript(t, "p1", [memory_file(tmp_path)])
 
     proc = start_hook(t, env, path_prefix=bin_dir)
+    child_pid: int | None = None
     try:
         wait_for(lambda: pid_file.exists() and pid_file.read_text() != "")
         child_pid = int(pid_file.read_text())
         proc.send_signal(signal.SIGTERM)
         code = proc.wait(timeout=10)
+        # Checked here, before the cleanup below could kill it on the test's behalf.
+        child_survived = pid_alive(child_pid)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        # A failing run must not leave the fake claude sleeping behind.
+        if child_pid is not None and pid_alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
     assert code == 0, proc.stderr.read() if proc.stderr else ""
     assert outcomes(env) == ["start", "killed:SIGTERM"]
-    assert not pid_alive(child_pid)
+    assert not child_survived
     assert lock_is_free(env)
 
 

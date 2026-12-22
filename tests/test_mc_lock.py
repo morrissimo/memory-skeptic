@@ -3,11 +3,11 @@
 import fcntl
 import os
 import threading
-import time
 from pathlib import Path
 
 import pytest
 
+import memory_check
 from memory_check import lock_path, prune_rounds, rounds_path
 from test_mc_hook import ISSUE, FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
 
@@ -64,16 +64,17 @@ def test_busy_session_gives_up_after_wait(setup: dict) -> None:
     assert outcomes(setup["env"]) == ["start", "busy"]
 
 
-def test_no_spare_time_gives_up_without_sleeping(setup: dict) -> None:
+def test_no_spare_time_gives_up_without_sleeping(setup: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(memory_check.time, "sleep", sleeps.append)
     runner = FakeRunner(ISSUE)
     fd = hold_lock(setup["env"])
-    began = time.monotonic()
     try:
         # 48 - HAIKU_FLOOR (40) - SAFETY_MARGIN (8) leaves no time to wait.
         code, _, _ = run(stop_input(setup["transcript"]), {**setup["env"], "CC_MEMORY_CHECK_HOOK_TIMEOUT": "48"}, runner)
     finally:
         os.close(fd)
-    assert time.monotonic() - began < 0.5
+    assert sleeps == []
     assert code == 0 and runner.prompts == []
     assert outcomes(setup["env"]) == ["start", "busy"]
 
@@ -90,7 +91,7 @@ def test_haiku_gets_what_is_left_after_waiting(setup: dict) -> None:
     assert code == 2
     # 60 - 8 = 52 s of budget, less the ~0.5 s spent waiting.
     [timeout] = runner.timeouts
-    assert timeout < 52
+    assert timeout < 51.75
 
 
 def test_waiting_check_runs_once_lock_is_released(setup: dict) -> None:
