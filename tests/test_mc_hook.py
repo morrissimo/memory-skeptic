@@ -20,15 +20,18 @@ CLEAN = '{"issues": []}'
 
 
 class FakeRunner:
-    """Stands in for run_haiku: records prompts, returns a canned reply or raises."""
+    """Stands in for run_haiku: records prompts and timeouts, returns a canned reply or raises."""
 
-    def __init__(self, reply: str = CLEAN, exc: Exception | None = None) -> None:
+    def __init__(self, reply: str = CLEAN, exc: BaseException | None = None) -> None:
         """Set the canned reply or exception."""
-        self.reply, self.exc, self.prompts = reply, exc, []
+        self.reply, self.exc = reply, exc
+        self.prompts: list[str] = []
+        self.timeouts: list[float] = []
 
-    def __call__(self, prompt: str, cwd: Path) -> str:
-        """Record the prompt, then reply or raise."""
+    def __call__(self, prompt: str, cwd: Path, timeout: float) -> str:
+        """Record the prompt and timeout, then reply or raise."""
         self.prompts.append(prompt)
+        self.timeouts.append(timeout)
         if self.exc:
             raise self.exc
         return self.reply
@@ -137,7 +140,8 @@ def test_start_logged_before_outcome(tmp_path: Path, env: dict[str, str], reply:
 
 
 def test_runner_failure_after_start_logs_error(tmp_path: Path, env: dict[str, str]) -> None:
-    def boom(prompt: str, cwd: Path) -> str:
+    def boom(prompt: str, cwd: Path, timeout: float) -> str:
+        """Fail the way a Haiku call that ran out of time does."""
         raise subprocess.TimeoutExpired("claude", 90)
 
     t = tmp_path / "t.jsonl"
@@ -468,3 +472,43 @@ def test_index_finding_shown_before_haiku_findings(tmp_path: Path, env: dict[str
     assert len(items) == 8
     assert "[index]" in items[0] and "Not listed in MEMORY.md" in items[0]
     assert "11 issues, showing 8" in err
+
+
+def test_hook_timeout_default_when_unset() -> None:
+    assert memory_check.hook_timeout({}) == 120.0
+
+
+@pytest.mark.parametrize(("value", "expected"), [("60", 60.0), ("98.5", 98.5)])
+def test_hook_timeout_parses_env(value: str, expected: float) -> None:
+    assert memory_check.hook_timeout({"CC_MEMORY_CHECK_HOOK_TIMEOUT": value}) == expected
+
+
+@pytest.mark.parametrize("value", ["", "abc", "0", "-5", "nan", "inf"])
+def test_hook_timeout_bad_values_fall_back(value: str) -> None:
+    assert memory_check.hook_timeout({"CC_MEMORY_CHECK_HOOK_TIMEOUT": value}) == 120.0
+
+
+def test_default_budget_gives_haiku_full_child_timeout(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    run(stop_input(t), env, runner)
+    assert runner.timeouts == [90]
+
+
+def test_short_hook_timeout_shrinks_haiku_timeout(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(CLEAN)
+    run(stop_input(t), {**env, "CC_MEMORY_CHECK_HOOK_TIMEOUT": "60"}, runner)
+    [timeout] = runner.timeouts
+    assert 50 < timeout <= 52
+
+
+def test_too_little_time_logs_no_time_and_skips_haiku(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_HOOK_TIMEOUT": "15"}, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["start", "no time"]

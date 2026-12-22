@@ -3,13 +3,16 @@
 import fcntl
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
-import memory_check
 from memory_check import lock_path, prune_rounds, rounds_path
 from test_mc_hook import ISSUE, FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
+
+# 48.3 - HAIKU_FLOOR (40) - SAFETY_MARGIN (8) = a 0.3 s lock wait.
+SHORT_WAIT = {"CC_MEMORY_CHECK_HOOK_TIMEOUT": "48.3"}
 
 
 def hold_lock(env: dict[str, str], session_id: str = "s1") -> int:
@@ -48,12 +51,11 @@ def test_lock_path_sits_next_to_rounds_file(tmp_path: Path) -> None:
     assert lock_path(tmp_path, "s1", "a1") != lock_path(tmp_path, "s1", None)
 
 
-def test_busy_session_gives_up_after_wait(setup: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(memory_check, "LOCK_WAIT", 0.3)
+def test_busy_session_gives_up_after_wait(setup: dict) -> None:
     runner = FakeRunner(ISSUE)
     fd = hold_lock(setup["env"])
     try:
-        code, out, err = run(stop_input(setup["transcript"]), setup["env"], runner)
+        code, out, err = run(stop_input(setup["transcript"]), {**setup["env"], **SHORT_WAIT}, runner)
     finally:
         os.close(fd)
     assert (code, out, err) == (0, "", "")
@@ -62,8 +64,36 @@ def test_busy_session_gives_up_after_wait(setup: dict, monkeypatch: pytest.Monke
     assert outcomes(setup["env"]) == ["start", "busy"]
 
 
-def test_waiting_check_runs_once_lock_is_released(setup: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(memory_check, "LOCK_WAIT", 5)
+def test_no_spare_time_gives_up_without_sleeping(setup: dict) -> None:
+    runner = FakeRunner(ISSUE)
+    fd = hold_lock(setup["env"])
+    began = time.monotonic()
+    try:
+        # 48 - HAIKU_FLOOR (40) - SAFETY_MARGIN (8) leaves no time to wait.
+        code, _, _ = run(stop_input(setup["transcript"]), {**setup["env"], "CC_MEMORY_CHECK_HOOK_TIMEOUT": "48"}, runner)
+    finally:
+        os.close(fd)
+    assert time.monotonic() - began < 0.5
+    assert code == 0 and runner.prompts == []
+    assert outcomes(setup["env"]) == ["start", "busy"]
+
+
+def test_haiku_gets_what_is_left_after_waiting(setup: dict) -> None:
+    runner = FakeRunner(ISSUE)
+    fd = hold_lock(setup["env"])
+    timer = threading.Timer(0.5, os.close, args=(fd,))
+    timer.start()
+    try:
+        code, _, _ = run(stop_input(setup["transcript"]), {**setup["env"], "CC_MEMORY_CHECK_HOOK_TIMEOUT": "60"}, runner)
+    finally:
+        timer.join()
+    assert code == 2
+    # 60 - 8 = 52 s of budget, less the ~0.5 s spent waiting.
+    [timeout] = runner.timeouts
+    assert timeout < 52
+
+
+def test_waiting_check_runs_once_lock_is_released(setup: dict) -> None:
     runner = FakeRunner(ISSUE)
     fd = hold_lock(setup["env"])
     timer = threading.Timer(0.3, os.close, args=(fd,))
@@ -87,12 +117,11 @@ def test_lock_released_after_runner_error(setup: dict) -> None:
     assert lock_is_free(setup["env"])
 
 
-def test_other_sessions_are_not_blocked(setup: dict, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(memory_check, "LOCK_WAIT", 0.3)
+def test_other_sessions_are_not_blocked(setup: dict) -> None:
     runner = FakeRunner(ISSUE)
     fd = hold_lock(setup["env"], session_id="other-session")
     try:
-        code, _, _ = run(stop_input(setup["transcript"]), setup["env"], runner)
+        code, _, _ = run(stop_input(setup["transcript"]), {**setup["env"], **SHORT_WAIT}, runner)
     finally:
         os.close(fd)
     assert code == 2 and len(runner.prompts) == 1

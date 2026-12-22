@@ -12,8 +12,10 @@ findings and adjusts the memory. Everything else is silent.
 """
 
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +24,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any, TextIO
 
 try:  # POSIX only; without it, overlapping checks simply aren't serialised.
@@ -262,10 +265,29 @@ def prune_rounds(state_dir: Path, now: float, max_age: float = ROUNDS_MAX_AGE) -
                 continue
 
 
-# Longest a check waits for an overlapping check of the same session to finish.
-# Stays under the hook's 120 s timeout; the Haiku call itself is capped at 90 s.
-LOCK_WAIT = 100.0
+# Claude Code terminates a hook at the `timeout` in its settings block (120 s in the
+# README), asyncRewake hooks included. The hook can't read that value, so it assumes the
+# default below unless CC_MEMORY_CHECK_HOOK_TIMEOUT says otherwise. The lock wait and the
+# Haiku call share that budget: see hook_timeout() and main().
+HOOK_TIMEOUT_ENV = "CC_MEMORY_CHECK_HOOK_TIMEOUT"
+DEFAULT_HOOK_TIMEOUT = 120.0
+# Held back for what the budget doesn't measure: uv and interpreter startup before main()
+# runs, the work after Haiku replies, and the kill-and-wait after a Haiku timeout.
+SAFETY_MARGIN = 8.0
+# Below this many seconds a Haiku call isn't worth starting.
+MIN_CHILD_TIMEOUT = 10.0
+# Least Haiku time a check keeps after waiting for the lock.
+HAIKU_FLOOR = 40.0
 LOCK_POLL = 0.2
+
+
+def hook_timeout(env: Mapping[str, str]) -> float:
+    """The hook's settings `timeout` in seconds: the env value if positive and finite, else 120."""
+    try:
+        value = float(env.get(HOOK_TIMEOUT_ENV, ""))
+    except ValueError:
+        return DEFAULT_HOOK_TIMEOUT
+    return value if math.isfinite(value) and value > 0 else DEFAULT_HOOK_TIMEOUT
 
 
 def lock_path(state_dir: Path, session_id: str, agent_id: str | None) -> Path:
@@ -663,7 +685,7 @@ HAIKU_COMMAND = [
 ]
 
 
-def run_haiku(prompt: str, cwd: Path, timeout: int = CHILD_TIMEOUT) -> str:
+def run_haiku(prompt: str, cwd: Path, timeout: float = CHILD_TIMEOUT) -> str:
     """Ask Haiku via ``claude -p``; raise on timeout or non-zero exit, return stdout."""
     cwd.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -764,12 +786,36 @@ def log(state_dir: Path, now: float, session_id: str, agent_id: str | None, outc
         pass
 
 
+class Terminated(BaseException):
+    """Raised in the main thread when the hook process is told to terminate."""
+
+    def __init__(self, signum: int) -> None:
+        """Remember which signal arrived."""
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _on_terminate(signum: int, frame: FrameType | None) -> None:
+    """Signal handler: turn the first SIGTERM into a Terminated exception."""
+    # One-shot: a second SIGTERM must not interrupt the logging the first one triggers.
+    signal.signal(signum, signal.SIG_IGN)
+    raise Terminated(signum)
+
+
+def install_terminate_handler() -> None:
+    """Make SIGTERM raise Terminated in the main thread; a no-op where that isn't possible."""
+    try:
+        signal.signal(signal.SIGTERM, _on_terminate)
+    except (ValueError, OSError, AttributeError):  # not the main thread, or no SIGTERM
+        pass
+
+
 def main(
     stdin: TextIO,
     stdout: TextIO,
     env: Mapping[str, str],
     now: float,
-    runner: Callable[[str, Path], str] = run_haiku,
+    runner: Callable[[str, Path, float], str] = run_haiku,
     stderr: TextIO | None = None,
 ) -> int:
     """Run the hook; silent (exit 0) unless the check finds issues.
@@ -779,6 +825,7 @@ def main(
     feedback" line). A SubagentStop prints a synchronous JSON block and returns 0, so the
     findings reach the subagent itself rather than waking the parent.
     """
+    started = time.monotonic()
     stderr = stderr if stderr is not None else sys.stderr
     if env.get(CHILD_ENV) == "1":
         return 0
@@ -791,6 +838,8 @@ def main(
     projects_root = _expand(Path(env.get("CC_MEMORY_CHECK_PROJECTS_ROOT") or claude_dir / "projects"))
     state_dir = _expand(Path(env.get("CC_MEMORY_CHECK_STATE_DIR") or claude_dir / "state" / "memory_check"))
     name = user_name(env)
+    # The lock wait and the Haiku call must both end before Claude Code's timeout.
+    deadline = started + hook_timeout(env) - SAFETY_MARGIN
     session_id, agent_id = "?", None
     try:
         rotate_log(state_dir, log_max_bytes(env))
@@ -809,10 +858,12 @@ def main(
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
-        # From here on every path logs an outcome line, so a "start" with no outcome
-        # after it marks a check that was killed from outside (issue #12).
+        # From here on every path logs an outcome line, a SIGTERM included, so a "start"
+        # with no outcome after it means a SIGKILL or a log that couldn't be written.
         log(state_dir, now, session_id, agent_id, "start")
-        with session_lock(lock_path(state_dir, session_id, agent_id), LOCK_WAIT) as acquired:
+        # Wait only as long as still leaves Haiku HAIKU_FLOOR seconds.
+        wait = max(0.0, deadline - HAIKU_FLOOR - time.monotonic())
+        with session_lock(lock_path(state_dir, session_id, agent_id), wait) as acquired:
             if not acquired:
                 log(state_dir, now, session_id, agent_id, "busy")
                 return 0
@@ -823,8 +874,22 @@ def main(
                 log(state_dir, now, session_id, agent_id, "no writes")
                 return 0
             return _check(
-                written, records, prompt_uuid, state_dir, session_id, agent_id, now, runner, stdout, stderr, name
+                written,
+                records,
+                prompt_uuid,
+                state_dir,
+                session_id,
+                agent_id,
+                now,
+                deadline,
+                runner,
+                stdout,
+                stderr,
+                name,
             )
+    except Terminated as exc:
+        log(state_dir, now, session_id, agent_id, f"killed:{signal.Signals(exc.signum).name}")
+        return 0
     except Exception as exc:  # never break the session
         log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
         return 0
@@ -838,16 +903,24 @@ def _check(
     session_id: str,
     agent_id: str | None,
     now: float,
-    runner: Callable[[str, Path], str],
+    deadline: float,
+    runner: Callable[[str, Path, float], str],
     stdout: TextIO,
     stderr: TextIO,
     name: str,
 ) -> int:
-    """Check this turn's memory writes and report findings; the caller holds the session lock."""
+    """Check this turn's memory writes and report findings; the caller holds the session lock.
+
+    ``deadline`` is the ``time.monotonic()`` value by which the Haiku call must end.
+    """
     rpath = rounds_path(state_dir, session_id, agent_id)
     rounds = load_rounds(rpath, prompt_uuid)
     if rounds["rounds"] >= MAX_ROUNDS:
         log(state_dir, now, session_id, agent_id, "cap reached")
+        return 0
+    timeout = min(CHILD_TIMEOUT, deadline - time.monotonic())
+    if timeout < MIN_CHILD_TIMEOUT:
+        log(state_dir, now, session_id, agent_id, "no time")
         return 0
 
     bodies = read_written(written, WRITTEN_FILE_BUDGET, WRITTEN_BUDGET)
@@ -862,7 +935,7 @@ def _check(
     )
 
     # Index problems are checked in Python (certain); Haiku judges the rest.
-    haiku = parse_findings(runner(prompt, state_dir))
+    haiku = parse_findings(runner(prompt, state_dir, timeout))
     if haiku is None:
         log(state_dir, now, session_id, agent_id, "unparseable")
         haiku = []
@@ -891,4 +964,5 @@ def _check(
 
 
 if __name__ == "__main__":
+    install_terminate_handler()
     sys.exit(main(sys.stdin, sys.stdout, os.environ, time.time()))
