@@ -438,3 +438,33 @@ def test_subagent_without_transcript_logs_no_transcript(env: dict[str, str]) -> 
     assert runner.prompts == []
     assert outcomes(env) == ["no transcript"]
     assert log_text(env).split("\t")[1:3] == ["s1", "a7"]
+
+
+def haiku_issues(n: int, file: str = "m.md") -> str:
+    """A Haiku reply with ``n`` distinct issues against ``file``."""
+    return json.dumps({"issues": [{"file": file, "category": "overclaim", "problem": f"haiku {i}"} for i in range(n)]})
+
+
+def test_findings_capped_at_eight_with_total_logged(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    code, _, err = run(stop_input(t), env, FakeRunner(haiku_issues(11)))
+    assert code == 2
+    assert sum(1 for ln in err.splitlines() if ln.startswith("- ")) == 8
+    assert "11 issues, showing 8" in err
+    assert "3 more not shown." in err
+    assert outcomes(env)[-1] == "issues:11"
+    state = memory_check.rounds_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), "s1", None)
+    assert len(json.loads(state.read_text())["last_findings"]) == 8
+
+
+def test_index_finding_shown_before_haiku_findings(tmp_path: Path, env: dict[str, str]) -> None:
+    f = memory_file(tmp_path)
+    (f.parent / "MEMORY.md").write_text("- nothing linked here\n")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [f])
+    _, _, err = run(stop_input(t), env, FakeRunner(haiku_issues(10)))
+    items = [ln for ln in err.splitlines() if ln.startswith("- ")]
+    assert len(items) == 8
+    assert "[index]" in items[0] and "Not listed in MEMORY.md" in items[0]
+    assert "11 issues, showing 8" in err
