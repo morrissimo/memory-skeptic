@@ -32,7 +32,7 @@ Installing takes two steps: download one file at a release tag, then add a `hook
 ### Step 1: download the script
 
 ```bash
-curl -fsSL --create-dirs -o ~/.claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.1.1/hooks/memory_check.py
+curl -fsSL --create-dirs -o ~/.claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.2.0/hooks/memory_check.py
 ```
 
 The script can live anywhere; `~/.claude/hooks/` is a convention. If you set `CLAUDE_CONFIG_DIR`, you may prefer `$CLAUDE_CONFIG_DIR/hooks/`. Wherever you put it, make the path in the settings command match.
@@ -74,7 +74,7 @@ Back up a settings file before you edit it.
 Every collaborator's clone needs the script at the same path, so commit it to the project. From the project root:
 
 ```bash
-curl -fsSL --create-dirs -o .claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.1.1/hooks/memory_check.py
+curl -fsSL --create-dirs -o .claude/hooks/memory_check.py https://raw.githubusercontent.com/morrissimo/memory-skeptic/v0.2.0/hooks/memory_check.py
 ```
 
 Then merge this block into `.claude/settings.json`:

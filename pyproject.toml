@@ -1,6 +1,6 @@
 [project]
 name = "memory-skeptic"
-version = "0.1.1"
+version = "0.2.0"
 description = "A Claude Code hook that checks every memory write for overclaims, contradictions and stale facts."
 readme = "README.md"
 license = "MIT"
