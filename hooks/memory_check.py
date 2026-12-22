@@ -401,7 +401,7 @@ def read_written(written: list[Path], per_file: int, total: int) -> dict[Path, s
     Each file gets ``min(per_file, what is left of total)`` characters. A longer
     file keeps its head plus a ``[truncated: …]`` line; a file with nothing left
     is not opened and is shown only as a marker. Markers don't count toward
-    the budgets. Read errors propagate, as before.
+    the budgets. Read errors propagate to the caller.
     """
     out: dict[Path, str] = {}
     used = 0

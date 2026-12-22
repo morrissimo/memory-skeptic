@@ -246,3 +246,33 @@ def test_prompt_shows_truncated_body_and_instructions_explain_it(tmp_path: Path)
     bodies = read_written([f], 20, 1_000)
     assert "[truncated:" in build_prompt(bodies, {}, [], "", [])
     assert "[truncated" in PROMPT_INSTRUCTIONS
+
+
+class _RecordingPath:
+    """Stands in for a Path: open() returns a file that records each read() size."""
+
+    def __init__(self, body: str) -> None:
+        """Set the text the fake file returns."""
+        self.body, self.read_sizes = body, []
+
+    def open(self, *args: object, **kwargs: object) -> "_RecordingPath":
+        """Return self as the open file."""
+        return self
+
+    def __enter__(self) -> "_RecordingPath":
+        """Context-manager entry."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Context-manager exit."""
+
+    def read(self, size: int = -1) -> str:
+        """Record ``size``, then return up to that many characters."""
+        self.read_sizes.append(size)
+        return self.body if size < 0 else self.body[:size]
+
+
+def test_read_written_reads_at_most_allowance_plus_one() -> None:
+    p = _RecordingPath("z" * 100)
+    read_written([p], 10, 1_000)  # type: ignore[list-item]
+    assert p.read_sizes == [11]
