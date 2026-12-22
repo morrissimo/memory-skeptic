@@ -91,7 +91,7 @@ def test_clean_haiku_but_unindexed_file_still_blocks(tmp_path: Path) -> None:
     t.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
     env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp_path / "projects"), "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "s")}
     err = io.StringIO()
-    code = main(io.StringIO(json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})), io.StringIO(), env, 0.0, lambda p, c: CLEAN, stderr=err)
+    code = main(io.StringIO(json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})), io.StringIO(), env, 0.0, lambda p, c, *_: CLEAN, stderr=err)
     assert code == 2
     reason = err.getvalue()
     assert "[index]" in reason
@@ -161,14 +161,14 @@ def test_round_two_across_attachment_record(tmp_path: Path) -> None:
     env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp_path / "projects"), "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "s")}
     issue = '{"issues": [{"file": "m.md", "problem": "p"}]}'
     hin = json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})
-    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c: issue, stderr=io.StringIO())
+    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=io.StringIO())
     with t.open("a") as f:
         f.write(json.dumps({"type": "attachment", "attachment": {"type": "hook_blocking_error"}}) + "\n")
         f.write(json.dumps({"type": "user", "message": {"content": "Stop hook feedback:\nmemory check"}}) + "\n")
         # The asyncRewake wake-up, as Claude Code 2.1.339 records it.
         f.write(json.dumps({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>"}}) + "\n")
     err = io.StringIO()
-    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c: issue, stderr=err)
+    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=err)
     assert "round 2/5" in err.getvalue()
 
 
@@ -220,7 +220,7 @@ def test_rewake_user_records_do_not_reset_rounds(tmp_path: Path) -> None:
     hin = json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})
     codes = []
     for i in range(MAX_ROUNDS + 1):
-        codes.append(main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c: issue, stderr=io.StringIO()))
+        codes.append(main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=io.StringIO()))
         with t.open("a") as f:
             wake = {"type": "user", "uuid": f"w{i}", "origin": {"kind": "task-notification"}, "message": {"content": REWAKE_TEXT}}
             f.write(json.dumps(wake) + "\n")
