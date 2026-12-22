@@ -28,11 +28,11 @@ Findings reach Claude labelled as an automated checker's claims to verify, not a
 
 ### Cost
 
-Checks run only on turns that wrote memory. Each check is one Haiku call of up to about 80,000 characters: up to 30,000 of the files written, 20,000 of other memory files, 30,000 of conversation, plus the instructions. A single prompt can trigger up to 5 checks, because each round of fixes is checked again.
+Checks run only on turns that wrote memory. Each check is one Haiku call of roughly 80,000 to 95,000 characters at most: up to 30,000 of the files written, 20,000 of other memory files and 30,000 of conversation, plus the instructions, the list of memory file names and, after the first round, the previous findings. Each round of fixes is checked again. Within one prompt, the main session and each subagent can each get up to 5 rounds of findings; a check that comes back clean ends the loop.
 
 ### Privacy
 
-The memory files Claude wrote, other memory files in the same folder and an excerpt of the conversation go to Haiku through your own `claude` login, and nowhere else. The Haiku call runs with no tools, no MCP servers, no slash commands and no hooks, and is not saved as a session.
+The memory files Claude wrote, other memory files in the same folder and an excerpt of the conversation go to Haiku through your own `claude` login, and nowhere else. The Haiku call runs with no tools, no MCP servers, no slash commands and no hooks, and is not saved as a session. Whether `claude -p` also includes your user-level `CLAUDE.md` in that call hasn't been checked. Between rounds, the latest findings, which quote memory text, are kept locally in the state directory.
 
 ## Install
 
@@ -125,8 +125,8 @@ The user-wide, just-me and session blocks are identical, so if more than one is 
    echo '{}' | uv run --no-project --script ~/.claude/hooks/memory_check.py
    ```
 
-   It exits silently, calls no model, and adds a `no transcript` line to `memory_check.log` (see [Read the log](#read-the-log)). An error here means `uv` or the path is wrong.
-2. Start a new Claude Code session and ask Claude to remember something. After Claude stops, the log should show a `start` line followed by `clean` or `issues:<n>`.
+   It exits without error, calls no model, and adds a `no transcript` line to `memory_check.log` (see [Read the log](#read-the-log)). An error here means `uv` or the path is wrong. If you set `CC_MEMORY_CHECK_STATE_DIR` or `CLAUDE_CONFIG_DIR` only in a settings `env` block, set it in your shell for this command too, or the line lands in `~/.claude/state/memory_check/`. If `CC_MEMORY_CHECK_DISABLED` is set in your shell, nothing is logged.
+2. Start a new Claude Code session with auto memory on, and ask Claude to save a memory. Within a minute or two of Claude stopping, the log should show a `start` line and then an outcome, usually `clean` or `issues:<n>`. If no `start` appears, Claude didn't write to a memory folder (for example, it saved the note to `CLAUDE.md` instead).
 
 ### Updating
 
@@ -134,9 +134,10 @@ Nothing updates itself. To update, re-run the download command with a newer tag.
 
 ### Uninstalling
 
-1. Remove the `Stop` and `SubagentStop` entries whose command runs `memory_check.py` from the settings file you added them to. Leave other entries in place.
-2. Delete the script (`~/.claude/hooks/memory_check.py`, or `.claude/hooks/memory_check.py` in a shared project).
-3. Optionally delete the state directory with the log: `<config dir>/state/memory_check/`, or the folder in `CC_MEMORY_CHECK_STATE_DIR`.
+1. Remove the `Stop` and `SubagentStop` entries whose command runs `memory_check.py` from the settings file you added them to. Leave other entries in place. For the one-session scope, delete the saved settings file instead.
+2. Remove any `CC_MEMORY_CHECK_*` variables you added to `env` blocks or your shell.
+3. Delete the script (`~/.claude/hooks/memory_check.py`, or `.claude/hooks/memory_check.py` in a shared project). For a shared project, commit the removal.
+4. Optionally delete the state directory with the log: `<config dir>/state/memory_check/`, or the folder in `CC_MEMORY_CHECK_STATE_DIR`.
 
 ## Configuration
 
