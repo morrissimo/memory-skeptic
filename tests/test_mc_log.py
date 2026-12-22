@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import memory_check
 from memory_check import DEFAULT_LOG_MAX_BYTES, LOG_NAME, LOG_ROTATED_NAME, log_max_bytes, rotate_log
 from test_mc_hook import FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
 
@@ -37,6 +38,7 @@ def test_log_at_or_under_the_limit_untouched(tmp_path: Path, size: int) -> None:
     rotate_log(tmp_path, 100)
     assert (tmp_path / LOG_NAME).read_text() == "x" * size
     assert not (tmp_path / LOG_ROTATED_NAME).exists()
+    assert not (tmp_path / (LOG_NAME + ".lock")).exists()
 
 
 def test_existing_rotated_log_is_replaced(tmp_path: Path) -> None:
@@ -75,6 +77,23 @@ def test_busy_rotation_lock_skips_rotation(tmp_path: Path) -> None:
         os.close(fd)
     assert (tmp_path / LOG_NAME).read_text() == "w" * 200
     assert not (tmp_path / LOG_ROTATED_NAME).exists()
+
+
+def test_recheck_under_lock_keeps_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A check that loses the race to rotate must not rename the fresh log over ``.log.1``."""
+    (tmp_path / LOG_NAME).write_text("h" * 200)
+    real_flock = memory_check.fcntl.flock
+
+    def rotated_meanwhile(fd: int, op: int) -> None:
+        """Simulate another check rotating between the first size check and the lock."""
+        os.replace(tmp_path / LOG_NAME, tmp_path / LOG_ROTATED_NAME)
+        (tmp_path / LOG_NAME).write_text("fresh\n")
+        real_flock(fd, op)
+
+    monkeypatch.setattr(memory_check.fcntl, "flock", rotated_meanwhile)
+    rotate_log(tmp_path, 100)
+    assert (tmp_path / LOG_ROTATED_NAME).read_text() == "h" * 200
+    assert (tmp_path / LOG_NAME).read_text() == "fresh\n"
 
 
 def test_hook_rotates_before_logging(tmp_path: Path, env: dict[str, str]) -> None:
