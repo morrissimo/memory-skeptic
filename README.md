@@ -22,8 +22,17 @@ Findings reach Claude labelled as an automated checker's claims to verify, not a
 
 - macOS or Linux. Windows is untested; see [Windows](#windows).
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
-- The `claude` CLI, logged in. Haiku runs through `claude -p` on your existing Claude subscription, so no API key is needed. Each check is one short Haiku call, and only on turns that wrote memory.
+- Claude Code with `asyncRewake` hook support. Tested on 2.1.339, 2.1.350 and 2.1.353; the minimum version isn't known.
+- The `claude` CLI, logged in. Haiku runs through `claude -p` on whatever account `claude` is logged in to, so no separate API key is needed. If that's an API key or a cloud provider rather than a subscription, the checks are billed to it.
 - `curl`, to download the script.
+
+### Cost
+
+Checks run only on turns that wrote memory. Each check is one Haiku call of up to about 80,000 characters: up to 30,000 of the files written, 20,000 of other memory files, 30,000 of conversation, plus the instructions. A single prompt can trigger up to 5 checks, because each round of fixes is checked again.
+
+### Privacy
+
+The memory files Claude wrote, other memory files in the same folder and an excerpt of the conversation go to Haiku through your own `claude` login, and nowhere else. The Haiku call runs with no tools, no MCP servers, no slash commands and no hooks, and is not saved as a session.
 
 ## Install
 
@@ -67,7 +76,13 @@ Pick one scope:
 
 For the just-me and session scopes the script sits in `~/.claude/hooks/` but does nothing on its own: only a settings entry runs it.
 
-Back up a settings file before you edit it.
+To merge the block into a settings file:
+
+- If the file doesn't exist, create it with the block as its whole content.
+- If the file has no `hooks` key, add the `hooks` key from the block alongside the existing keys.
+- If the file already has `hooks`, add the block's `Stop` entry to the end of the existing `Stop` array, and the `SubagentStop` entry to the end of the existing `SubagentStop` array, creating either array if it's missing. Keep every entry already there: replacing an array removes your other hooks.
+
+Back up a settings file before you edit it. Claude Code keeps `settings.local.json` out of git only when it creates that file itself; if you create it by hand, check that your `.gitignore` covers it.
 
 ### Shared project
 
@@ -98,13 +113,30 @@ Then merge this block into `.claude/settings.json`:
 
 Claude Code runs hooks from project settings files only after you trust the project folder.
 
-### Install at one scope
+### If more than one scope is active
 
 The user-wide, just-me and session blocks are identical, so if more than one is active the check still runs once. The shared-project command is different, so combining it with any other scope runs the check twice.
+
+### Check it works
+
+1. Run the script by hand with empty input. Use the path from your settings command:
+
+   ```bash
+   echo '{}' | uv run --no-project --script ~/.claude/hooks/memory_check.py
+   ```
+
+   It exits silently, calls no model, and adds a `no transcript` line to `memory_check.log` (see [Read the log](#read-the-log)). An error here means `uv` or the path is wrong.
+2. Start a new Claude Code session and ask Claude to remember something. After Claude stops, the log should show a `start` line followed by `clean` or `issues:<n>`.
 
 ### Updating
 
 Nothing updates itself. To update, re-run the download command with a newer tag. For a shared project, commit the new file.
+
+### Uninstalling
+
+1. Remove the `Stop` and `SubagentStop` entries whose command runs `memory_check.py` from the settings file you added them to. Leave other entries in place.
+2. Delete the script (`~/.claude/hooks/memory_check.py`, or `.claude/hooks/memory_check.py` in a shared project).
+3. Optionally delete the state directory with the log: `<config dir>/state/memory_check/`, or the folder in `CC_MEMORY_CHECK_STATE_DIR`.
 
 ## Configuration
 
@@ -153,7 +185,7 @@ If you set Claude Code's `autoMemoryDirectory`, the hook can't see that setting.
 - The hook checks `.md` files directly in that folder, not in subfolders. Symlinks are resolved, so a path through a symlink still matches.
 - The default `<config dir>/projects/<project>/memory/` folders are still checked as well.
 
-## Where to look
+## Read the log
 
 - `memory_check.log` in the state directory (`CC_MEMORY_CHECK_STATE_DIR`; by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has a `start` line when a check finds memory writes, then a final outcome line: `clean`, `issues:<n>`, `cap reached`, `busy`, `no writes`, `no time`, `killed:SIGTERM` or `error:<type>`. The last two can also appear on their own, with no `start`. An `unparseable` line (Haiku's reply couldn't be read) may come before the final outcome. Each line after `start` repeats its timestamp, session and agent.
 - The less obvious outcomes:
