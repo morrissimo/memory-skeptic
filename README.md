@@ -6,15 +6,17 @@ A cheap skeptic for Claude Code's memory: a hook that checks every memory write 
 
 Claude Code's auto-memory writes notes that outlive the conversation that produced them. A note that claims more than the conversation supports ("the user always wants X" from one remark), contradicts another note, or never makes it into the `MEMORY.md` index quietly misleads every future session. Claude is a poor judge of its own overclaims, because it wrote them.
 
-When Claude writes or edits a memory file (`~/.claude/projects/<project>/memory/*.md`, or the folder you name in `CC_MEMORY_CHECK_MEMORY_DIR`), this hook asks Haiku to review it. Haiku sees the file, the recent conversation (including one-line summaries of the tool calls Claude made) and the other memory files in the same folder. It flags:
+When Claude writes or edits a memory file (`~/.claude/projects/<project>/memory/*.md`, or the folder you name in `CC_MEMORY_CHECK_MEMORY_DIR`), this hook asks Haiku to review it. Haiku sees the file (up to 10,000 characters of each file written, 30,000 in total), the recent conversation (including one-line summaries of the tool calls Claude made) and the other memory files in the same folder (as many as fit in 20,000 characters). It flags:
 
 - **overclaim:** the memory claims more than the conversation supports
 - **inconsistency:** it contradicts another memory file
 - **staleness:** it uses relative dates, or treats a time-bound fact as permanent
 
-The hook also checks deterministically, with no model involved, that the file is listed in `MEMORY.md`.
+The hook also checks the `MEMORY.md` index itself, with no model involved. Each memory file Claude wrote must be linked from the `MEMORY.md` in its folder, as a markdown link such as `[title](name.md)`; a folder with no `MEMORY.md` is reported too. If Claude wrote `MEMORY.md` itself, every `.md` file it links to must exist.
 
 It is silent unless something is wrong. In the main session it runs in the background after Claude stops (an `asyncRewake` hook). On findings it exits 2, which wakes Claude with them: you see a single "Stop hook feedback" line, then Claude explains each finding and fixes or defends the memory. In subagents it runs synchronously and blocks the subagent's stop instead, so the findings land in the subagent's final report. The back-and-forth is capped at 5 rounds per prompt.
+
+Findings reach Claude labelled as an automated checker's claims to verify, not as instructions. Each part of a Haiku finding (file, category, claim, problem, suggestion) is cut to one line of at most 300 characters, and at most 8 findings are passed on per round; any others come back in the next round if they still apply. Findings from the deterministic `MEMORY.md` check always come first, so while there are 8 or more of them, Haiku's findings stay hidden until the index is fixed.
 
 ## Requirements
 
@@ -114,6 +116,8 @@ Everything is optional; the defaults need no setup. Set a variable in your shell
 | `CC_MEMORY_CHECK_DISABLED` | unset | `1` or `true` (any case) makes the hook exit immediately |
 | `CC_MEMORY_CHECK_MEMORY_DIR` | unset | An extra memory folder to watch. See [Custom memory folder](#custom-memory-folder-automemorydirectory) |
 | `CC_MEMORY_CHECK_STATE_DIR` | `<config dir>/state/memory_check` | Log, round counters and lock files |
+| `CC_MEMORY_CHECK_LOG_MAX_BYTES` | `1000000` | Size in bytes at which `memory_check.log` is renamed to `memory_check.log.1`. A whole number: values like `1e6` or `1MB` fall back to the default. `0` turns rotation off |
+| `CC_MEMORY_CHECK_HOOK_TIMEOUT` | `120` | Seconds. Must equal the `timeout` in your settings block. Set it only if you change that `timeout`. A value that isn't a positive number falls back to the default |
 | `CC_MEMORY_CHECK_PROJECTS_ROOT` | `<config dir>/projects` | Where the `<project>/memory/*.md` folders live |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's own variable. The hook reads it to find `<config dir>` |
 
@@ -122,6 +126,7 @@ Notes:
 - Claude Code copies `env` values as written, without expanding `~` or `$HOME`. The hook expands a leading `~` itself in `CC_MEMORY_CHECK_MEMORY_DIR`, `CC_MEMORY_CHECK_STATE_DIR` and `CC_MEMORY_CHECK_PROJECTS_ROOT`, so `~/x` works in those three.
 - Claude Code reads `CLAUDE_CONFIG_DIR` from your shell, user settings or managed settings only. It ignores it in project and local settings.
 - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` removes `CLAUDE_CONFIG_DIR` from hook environments. If you set both, also set `CC_MEMORY_CHECK_PROJECTS_ROOT` and `CC_MEMORY_CHECK_STATE_DIR`; otherwise the hook looks in `~/.claude` and silently finds nothing.
+- If you change `timeout` in the settings block, set `CC_MEMORY_CHECK_HOOK_TIMEOUT` to the same number. Claude Code terminates a hook at that `timeout`, and the hook can't read it, so it assumes 120 seconds. Of those, the hook holds back 8 seconds. It waits up to 72 seconds for an overlapping check of the same session and agent, as long as at least 40 seconds stay free for Haiku. Haiku gets whatever is left, up to 90 seconds. Below a 48-second timeout the hook doesn't wait for overlapping checks at all. Below 18 seconds it can't run a check, and logs `no time` instead of calling Haiku.
 
 ### Turning it off
 
@@ -150,8 +155,17 @@ If you set Claude Code's `autoMemoryDirectory`, the hook can't see that setting.
 
 ## Where to look
 
-- `memory_check.log` in the state directory (by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has a `start` line when a check finds memory writes, then a final outcome line: `clean`, `issues:<n>`, `cap reached`, `busy`, `no writes` or `error:<type>`. An `unparseable` line (Haiku's reply couldn't be read) may come before the final outcome. Each line after `start` repeats its timestamp, session and agent. A `start` with no final outcome matching all three means the check didn't finish: it was killed, or the log couldn't be written. Two checks of the same session and agent that start in the same second can't be told apart.
-- Round counters and lock files live alongside it (`rounds-*.json`, `rounds-*.lock`) and are pruned after a day.
+- `memory_check.log` in the state directory (`CC_MEMORY_CHECK_STATE_DIR`; by default `<config dir>/state/memory_check/`, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`) has a `start` line when a check finds memory writes, then a final outcome line: `clean`, `issues:<n>`, `cap reached`, `busy`, `no writes`, `no time`, `killed:SIGTERM` or `error:<type>`. The last two can also appear on their own, with no `start`. An `unparseable` line (Haiku's reply couldn't be read) may come before the final outcome. Each line after `start` repeats its timestamp, session and agent.
+- The less obvious outcomes:
+  - `issues:<n>` counts every finding, not only the 8 shown to Claude. When there are more than 8, the first line of the feedback Claude gets ends `<n> issues, showing 8`.
+  - `busy`: another check of the same session and agent held the lock for as long as this one could wait, so the writes in that turn were not checked.
+  - `no time`: too little of the hook's timeout was left to call Haiku.
+  - `killed:SIGTERM`: the hook was terminated before it finished, most likely by Claude Code at the hook's `timeout`. Like `error:<type>`, it can appear without a `start` line, when the hook stopped before it found any memory writes.
+- A `start` with no final outcome matching its timestamp, session and agent means the check died without being able to say so: it was killed by a signal other than SIGTERM (for example SIGKILL), or the log couldn't be written. Two checks of the same session and agent that start in the same second can't be told apart.
+- A `no transcript` line on its own, with no `start`, means the hook input didn't say where the transcript is, so nothing was checked. If it appears, Claude Code's hook input has probably changed.
+- Known gaps in SIGTERM handling. A SIGTERM while `uv` or Python is still starting, before the hook can catch it, kills the hook with no log line. A SIGTERM after the findings are saved but before they are delivered uses up a round, and those findings never reach Claude.
+- When the log passes `CC_MEMORY_CHECK_LOG_MAX_BYTES` (1 MB by default), it is renamed to `memory_check.log.1`, replacing the previous one, and a new log starts. Up to about twice the limit sits on disk. A `start` at the end of `memory_check.log.1` may have its outcome at the top of `memory_check.log`.
+- Round counters and lock files live alongside it (`rounds-*.json`, `rounds-*.lock`). The hook deletes those older than a day whenever a check reports issues. `memory_check.log.lock` is used during rotation and is never pruned.
 
 ## Windows
 
