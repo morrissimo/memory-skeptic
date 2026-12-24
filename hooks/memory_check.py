@@ -672,6 +672,10 @@ DISABLED_ENV = "CC_MEMORY_CHECK_DISABLED"
 HAIKU_COMMAND = [
     "claude",
     "-p",
+    # Don't load the user's CLAUDE.md files, skills, plugins, hooks or MCP servers.
+    # Without this the child reads ~/.claude/CLAUDE.md into Haiku's context.
+    # Auth is unaffected (unlike --bare, which requires an API key).
+    "--safe-mode",
     # Don't save each check as a resumable session (it holds conversation excerpts).
     "--no-session-persistence",
     "--model",

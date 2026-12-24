@@ -22,7 +22,7 @@ Findings reach Claude labelled as an automated checker's claims to verify, not a
 
 - macOS or Linux. Windows is untested; see [Windows](#windows).
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
-- Claude Code with `asyncRewake` hook support. Tested on 2.1.339, 2.1.350 and 2.1.353; the minimum version isn't known.
+- Claude Code with `asyncRewake` hook support and the `--safe-mode` flag. Tested on 2.1.353; the minimum version isn't known. If your `claude` doesn't accept `--safe-mode`, every check fails and logs `error:RuntimeError`. Run `claude --help` and look for `--safe-mode` to check.
 - The `claude` CLI, logged in. Haiku runs through `claude -p` on whatever account `claude` is logged in to, so no separate API key is needed. If that's an API key or a cloud provider rather than a subscription, the checks are billed to it.
 - `curl`, to download the script.
 
@@ -32,7 +32,30 @@ Checks run only on turns that wrote memory. Each check is one Haiku call of roug
 
 ### Privacy
 
-The memory files Claude wrote, other memory files in the same folder and an excerpt of the conversation go to Haiku through your own `claude` login, and nowhere else. The Haiku call runs with no tools, no MCP servers, no slash commands and no hooks, and is not saved as a session. Whether `claude -p` also includes your user-level `CLAUDE.md` in that call hasn't been checked. Between rounds, the latest findings, which quote memory text, are kept locally in the state directory.
+**What is sent.** Each check sends Haiku the memory files Claude wrote in that turn, the other memory files in the same folder, the list of memory file names, an excerpt of the conversation (including one-line summaries of Claude's tool calls), the checker's instructions and, after the first round, the previous findings. It goes through your own `claude` login to Anthropic, or to the cloud provider `claude` is set up for, and nowhere else. The hook makes no other network calls.
+
+**How the Haiku call is locked down.** The hook runs `claude -p` with these flags (see `HAIKU_COMMAND` in the script):
+
+| Flag | What it prevents |
+| :- | :- |
+| `--safe-mode` | Loading your `CLAUDE.md` files, skills, installed plugins, hooks, MCP servers, custom commands and agents, and output styles. Without it, Claude Code adds your `~/.claude/CLAUDE.md` to Haiku's context. Your login works as normal. |
+| `--tools ""` | Haiku using any tool: it can't read files, run commands or fetch URLs. It only sees the prompt. |
+| `--strict-mcp-config` | Loading MCP servers from your user or project config. No `--mcp-config` is given, so none are added. |
+| `--disable-slash-commands` | Running skills or slash commands. |
+| `--settings '{"disableAllHooks": true}'` | Running any hook in the child session, this one included. |
+| `--no-session-persistence` | Saving the check as a session, so the conversation excerpt isn't written to disk and doesn't appear in `claude --resume`. |
+
+`--model haiku` picks the model; it isn't a privacy control.
+
+The flags overlap on purpose: if one stops working in a future Claude Code version, the others still hold. In addition, the prompt is passed on standard input, not on the command line, so other processes can't read it from the process list. The child also gets `CC_MEMORY_CHECK_CHILD=1`, so this hook exits immediately if anything runs it inside its own child session.
+
+`--safe-mode` doesn't turn off settings your organization manages (managed policy settings and managed plugins' hooks). Those still apply to the Haiku call, as they do to every Claude Code session.
+
+**What is kept locally.** Everything is in the state directory (`<config dir>/state/memory_check/` by default):
+
+- `memory_check.log`: one line per event with a timestamp, session ID, agent ID and outcome. No memory or conversation text.
+- `rounds-*.json`: the round count and the latest findings, which quote memory text. Created with owner-only permissions. Deleted after a day, the next time any check reports issues.
+- `*.lock`: empty lock files.
 
 ## Install
 
