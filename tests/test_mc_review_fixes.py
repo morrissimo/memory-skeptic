@@ -187,6 +187,8 @@ def test_haiku_child_skips_user_customizations() -> None:
     # Defence in depth: the explicit lockdown flags stay even with --safe-mode.
     for flag in ("--strict-mcp-config", "--disable-slash-commands", "--settings"):
         assert flag in HAIKU_COMMAND
+    settings = HAIKU_COMMAND[HAIKU_COMMAND.index("--settings") + 1]
+    assert json.loads(settings) == {"disableAllHooks": True}
     tools = HAIKU_COMMAND.index("--tools")
     assert HAIKU_COMMAND[tools + 1] == ""
 
