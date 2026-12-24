@@ -179,6 +179,20 @@ def test_haiku_child_not_persisted() -> None:
     assert "--no-session-persistence" in HAIKU_COMMAND
 
 
+def test_haiku_child_skips_user_customizations() -> None:
+    """The child must not load CLAUDE.md, skills, plugins, hooks or MCP (#25)."""
+    assert "--safe-mode" in HAIKU_COMMAND
+    # --bare would also skip CLAUDE.md but breaks subscription (OAuth) logins.
+    assert "--bare" not in HAIKU_COMMAND
+    # Defence in depth: the explicit lockdown flags stay even with --safe-mode.
+    for flag in ("--strict-mcp-config", "--disable-slash-commands", "--settings"):
+        assert flag in HAIKU_COMMAND
+    settings = HAIKU_COMMAND[HAIKU_COMMAND.index("--settings") + 1]
+    assert json.loads(settings) == {"disableAllHooks": True}
+    tools = HAIKU_COMMAND.index("--tools")
+    assert HAIKU_COMMAND[tools + 1] == ""
+
+
 # --- asyncRewake wake-ups recorded as user records (seen live, Claude Code 2.1.341) ---
 
 REWAKE_TEXT = (

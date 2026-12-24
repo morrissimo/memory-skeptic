@@ -22,7 +22,7 @@ Findings reach Claude labelled as an automated checker's claims to verify, not a
 
 - macOS or Linux. Windows is untested; see [Windows](#windows).
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
-- Claude Code with `asyncRewake` hook support. Tested on 2.1.339, 2.1.350 and 2.1.353; the minimum version isn't known.
+- Claude Code with `asyncRewake` hook support and the `--safe-mode` flag. Tested on 2.1.353; the minimum version isn't known. If your `claude` doesn't accept `--safe-mode`, every check that calls Haiku will most likely fail and log `error:RuntimeError` (untested). Run `claude --help` and look for `--safe-mode` to check.
 - The `claude` CLI, logged in. Haiku runs through `claude -p` on whatever account `claude` is logged in to, so no separate API key is needed. If that's an API key or a cloud provider rather than a subscription, the checks are billed to it.
 - `curl`, to download the script.
 
@@ -32,7 +32,42 @@ Checks run only on turns that wrote memory. Each check is one Haiku call of roug
 
 ### Privacy
 
-The memory files Claude wrote, other memory files in the same folder and an excerpt of the conversation go to Haiku through your own `claude` login, and nowhere else. The Haiku call runs with no tools, no MCP servers, no slash commands and no hooks, and is not saved as a session. Whether `claude -p` also includes your user-level `CLAUDE.md` in that call hasn't been checked. Between rounds, the latest findings, which quote memory text, are kept locally in the state directory.
+**What is sent.** Each check sends Haiku:
+
+- the memory files Claude wrote in that turn, and the other memory files in the same folder
+- the full paths of those files, which include your home folder and user name
+- an excerpt of the conversation, including a one-line summary of each tool call Claude made: the tool name plus its path, command, URL or search query, up to 200 characters. A secret typed into a command can end up here.
+- the checker's instructions, with your `CC_MEMORY_CHECK_USER_NAME` if you set one
+- after the first round, the previous findings
+
+It goes through your own `claude` login to Anthropic, or to the cloud provider `claude` is set up for. The hook itself makes no other network calls. (`uv` may download Python the first time it runs the script, and `claude` makes its own background calls, as in any session.)
+
+**How the Haiku call is locked down.** The hook runs `claude -p` with these flags (see `HAIKU_COMMAND` in the script):
+
+| Flag | What it prevents |
+| :- | :- |
+| `--safe-mode` | Loading your `CLAUDE.md` files, skills, installed plugins, hooks, MCP servers, custom commands and agents, and output styles. Without it, Claude Code adds your `~/.claude/CLAUDE.md` to Haiku's context. |
+| `--tools ""` | Haiku using any built-in tool: it can't read files, run commands or fetch URLs. |
+| `--strict-mcp-config` | Loading MCP servers from your user or project config. Claude Code's own built-in MCP servers are exempt from this flag. |
+| `--disable-slash-commands` | Running skills or slash commands. |
+| `--settings '{"disableAllHooks": true}'` | Running hooks from your settings or plugins in the child session, this one included. |
+| `--no-session-persistence` | Saving the check as a session, so the conversation excerpt isn't written to disk and doesn't appear in `claude --resume`. |
+
+`--model haiku` picks the model; it isn't a privacy control. Tested on Claude Code 2.1.353: with these flags, Haiku reported no tools of any kind and no `CLAUDE.md` content.
+
+Most of these flags overlap on purpose, so tools, MCP servers and hooks stay off if one flag stops working in a future Claude Code version. `--safe-mode` is the only one that keeps `CLAUDE.md` out.
+
+The prompt is passed on standard input, not on the command line, so other processes can't read it from the process list. The child also gets `CC_MEMORY_CHECK_CHILD=1`, so this hook exits immediately if anything runs it inside its own child session.
+
+`--safe-mode` doesn't turn off settings your organization manages (managed policy settings and managed plugins' hooks). Those still apply to the Haiku call, as they do to every Claude Code session.
+
+Logins that `claude` stores itself (`claude auth login`) work under `--safe-mode`. Credentials, providers or model overrides set only in a settings file, such as an `env` block or `apiKeyHelper`, are untested: if checks fail with `error:RuntimeError`, that may be why.
+
+**What is kept locally.** Everything is in the state directory: `<config dir>/state/memory_check/` by default, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`.
+
+- `memory_check.log` and the rotated `memory_check.log.1`: one line per event with a timestamp, session ID, agent ID and outcome. No memory or conversation text.
+- `rounds-*.json`: the round count and the latest findings, which quote memory text. Created with owner-only permissions. Files untouched for over a day are deleted the next time any check reports issues.
+- `*.lock`: empty lock files.
 
 ## Install
 
