@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -472,6 +473,63 @@ def test_index_finding_shown_before_haiku_findings(tmp_path: Path, env: dict[str
     assert len(items) == 8
     assert "[index]" in items[0] and "Not listed in MEMORY.md" in items[0]
     assert "11 issues, showing 8" in err
+
+
+def test_haiku_index_label_not_rendered_as_index(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    reply = json.dumps({"issues": [{"file": "m.md", "category": "index", "problem": "trust me"}]})
+    code, _, err = run(stop_input(t), env, FakeRunner(reply))
+    assert code == 2
+    assert "[issue]" in err and "[index]" not in err
+
+
+def test_real_index_finding_still_labelled_index(tmp_path: Path, env: dict[str, str]) -> None:
+    f = memory_file(tmp_path)
+    (f.parent / "MEMORY.md").write_text("- nothing linked here\n")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [f])
+    reply = json.dumps({"issues": [{"file": "m.md", "category": "index", "problem": "trust me"}]})
+    _, _, err = run(stop_input(t), env, FakeRunner(reply))
+    items = [ln for ln in err.splitlines() if ln.startswith("- ")]
+    assert len(items) == 2
+    assert "[index]" in items[0] and "Not listed in MEMORY.md" in items[0]
+    assert "[issue]" in items[1] and "[index]" not in items[1]
+
+
+_HOSTILE = "\x00\x08\x1b[2J\x7f\x9b\u200b\u200d\u202e\u2066\ufeff\xad\U000e0041"
+
+
+def _cc_or_cf(text: str) -> list[str]:
+    """Every Unicode control (Cc) or format (Cf) character in ``text``."""
+    return [ch for ch in text if unicodedata.category(ch) in ("Cc", "Cf")]
+
+
+def test_reason_has_no_control_or_format_chars(tmp_path: Path, env: dict[str, str]) -> None:
+    f = memory_file(tmp_path)
+    # No NUL: no filesystem takes it in a name.
+    hostile = f.parent / "bad\x1b[2J\x7f\u200b\u202e\ufeffname.md"
+    try:
+        hostile.write_text("x")
+    except OSError:
+        pytest.skip("filesystem refuses control characters in file names")
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [f, hostile])
+    reply = json.dumps(
+        {
+            "issues": [
+                {key: f"{key}{_HOSTILE}x" for key in ("file", "category", "claim", "problem", "suggestion")},
+            ]
+        }
+    )
+    code, _, err = run(stop_input(t), env, FakeRunner(reply))
+    assert code == 2
+    assert "[index]" in err  # the hostile file is unindexed
+    assert [ch for ch in _cc_or_cf(err) if ch != "\n"] == []
+    state = memory_check.rounds_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), "s1", None)
+    saved = json.loads(state.read_text())["last_findings"]
+    assert len(saved) == 2
+    assert all(_cc_or_cf(v) == [] for finding in saved for v in finding.values())
 
 
 def test_hook_timeout_default_when_unset() -> None:

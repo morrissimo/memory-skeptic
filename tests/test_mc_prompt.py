@@ -3,8 +3,11 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from memory_check import (
     FINDING_FIELD_MAX,
+    HAIKU_CATEGORIES,
     MAX_FINDINGS,
     PROMPT_INSTRUCTIONS,
     WRITTEN_BUDGET,
@@ -371,3 +374,71 @@ def test_parse_drops_unknown_keys() -> None:
 def test_parse_drops_entry_with_blank_file_or_problem() -> None:
     assert _parse_one({"file": "a.md", "problem": " \n\t "}) == []
     assert _parse_one({"file": "  ", "problem": "p"}) == []
+
+
+# --- #20: Haiku can't use the index category ---
+
+
+def test_parse_drops_index_category() -> None:
+    [f] = _parse_one({"file": "a.md", "problem": "p", "category": "index"})
+    assert "category" not in f
+    reason = format_reason([f], 1, is_subagent=False)
+    assert "[issue]" in reason and "[index]" not in reason
+
+
+@pytest.mark.parametrize("category", HAIKU_CATEGORIES)
+def test_parse_keeps_each_haiku_category(category: str) -> None:
+    [f] = _parse_one({"file": "a.md", "problem": "p", "category": category})
+    assert f["category"] == category
+
+
+# --- #21: control and format characters ---
+
+_FIELDS = ("file", "claim", "problem", "suggestion")
+
+
+def _parse_field(field: str, value: str) -> dict:
+    """Parse one finding whose ``field`` is ``value`` (other required fields filled in)."""
+    finding = {"file": "a.md", "problem": "p", field: value}
+    [f] = _parse_one(finding)
+    return f
+
+
+@pytest.mark.parametrize("field", _FIELDS)
+@pytest.mark.parametrize("sep", ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_parse_collapses_line_breaks_in_every_field(field: str, sep: str) -> None:
+    assert _parse_field(field, "a" + sep + "b")[field] == "a b"
+
+
+@pytest.mark.parametrize("field", _FIELDS)
+@pytest.mark.parametrize(
+    "ch",
+    ["\x00", "\x08", "\x1b", "\x7f", "\x9b", "\u200b", "\u200d", "\u202e", "\u2066", "\ufeff", "\xad", "\U000e0041"],
+)
+def test_parse_strips_control_and_format_chars(field: str, ch: str) -> None:
+    assert _parse_field(field, "a" + ch + "b")[field] == "ab"
+
+
+def test_parse_escape_sequence_loses_only_the_escape() -> None:
+    assert _parse_field("problem", "x\x1b[2Jy")["problem"] == "x[2Jy"
+
+
+def test_parse_no_double_space_after_strip() -> None:
+    assert _parse_field("problem", "a \u200b b")["problem"] == "a b"
+
+
+def test_parse_keeps_non_ascii_text() -> None:
+    assert _parse_field("problem", "café 日本語 naïve")["problem"] == "café 日本語 naïve"
+
+
+def test_parse_clip_counts_after_strip() -> None:
+    assert _parse_field("problem", "\u200b".join("x" * FINDING_FIELD_MAX))["problem"] == "x" * FINDING_FIELD_MAX
+
+
+def test_parse_drops_entry_that_is_only_control_chars() -> None:
+    assert _parse_one({"file": "a.md", "problem": "\x00\u200b"}) == []
+    assert _parse_one({"file": "\x00\u200b", "problem": "p"}) == []
+
+
+def test_parse_category_cleaned_before_whitelist() -> None:
+    assert _parse_field("category", "over\u200bclaim")["category"] == "overclaim"

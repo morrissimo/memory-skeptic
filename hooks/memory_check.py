@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
@@ -333,7 +334,10 @@ CONVERSATION_BUDGET = 30_000
 SIBLINGS_BUDGET = 20_000
 WRITTEN_FILE_BUDGET = 10_000
 WRITTEN_BUDGET = 30_000
-CATEGORIES = ("overclaim", "inconsistency", "index", "staleness")
+# Haiku may only use these; "index" is reserved for the hook's own MEMORY.md check.
+HAIKU_CATEGORIES = ("overclaim", "inconsistency", "staleness")
+INDEX_CATEGORY = "index"
+CATEGORIES = HAIKU_CATEGORIES + (INDEX_CATEGORY,)
 
 
 ACTION_MAX = 200
@@ -455,6 +459,7 @@ def index_findings(written: list[Path]) -> list[dict]:
       directory's MEMORY.md.
     - If MEMORY.md itself was written, every .md it links must exist.
     The existing backlog is not audited: only files written this turn.
+    Findings go through ``_clean_finding`` like Haiku's: paths and link names come from untrusted text.
     """
     findings: list[dict] = []
     for path in written:
@@ -465,11 +470,12 @@ def index_findings(written: list[Path]) -> list[dict]:
             except OSError:
                 continue
             for name in dict.fromkeys(links):
-                if not (path.parent / name).is_file():
+                # os.path.isfile, not Path.is_file: on 3.12 the latter raises for a name too long to stat.
+                if not os.path.isfile(path.parent / name):
                     findings.append(
                         {
                             "file": str(path),
-                            "category": "index",
+                            "category": INDEX_CATEGORY,
                             "problem": f"MEMORY.md links {name}, which does not exist.",
                             "suggestion": "Remove the entry or create the file.",
                         }
@@ -483,14 +489,15 @@ def index_findings(written: list[Path]) -> list[dict]:
             findings.append(
                 {
                     "file": str(path),
-                    "category": "index",
+                    "category": INDEX_CATEGORY,
                     "problem": "Not listed in MEMORY.md, so future sessions will not load it."
                     if linked is not None
                     else "This memory directory has no MEMORY.md index.",
                     "suggestion": "Add a one-line pointer to MEMORY.md.",
                 }
             )
-    return findings
+    cleaned = (_clean_finding(f, (INDEX_CATEGORY,)) for f in findings)
+    return [f for f in cleaned if f is not None]
 
 
 USER_NAME_ENV = "CC_MEMORY_CHECK_USER_NAME"
@@ -606,23 +613,41 @@ FINDINGS_HEADER = (
 FINDINGS_OMITTED = "{n} more not shown. The next check will raise any that still apply."
 
 
-def _clean_finding(raw: dict) -> dict | None:
-    """One Haiku finding with only known string fields, each on one line and clipped; None if unusable.
+def _one_line(value: str) -> str:
+    """``value`` on one line: whitespace becomes a space, control and format characters go, runs collapse.
+
+    One pass, then the collapse: stripping first would delete ``\\n`` (a control character) and glue
+    words together; collapsing first would leave a double space where a zero-width character sat.
+    """
+    kept: list[str] = []
+    for ch in value:
+        if ch.isspace():
+            kept.append(" ")
+        elif unicodedata.category(ch) not in ("Cc", "Cf"):
+            kept.append(ch)
+    return " ".join("".join(kept).split())
+
+
+def _clean_finding(raw: dict, categories: tuple[str, ...] = HAIKU_CATEGORIES) -> dict | None:
+    """One finding with only known string fields, each on one line and clipped; None if unusable.
 
     Haiku reads untrusted conversation text, so its findings are treated as untrusted too:
     a newline could forge the hook's own lines, and anything kept goes back into the next prompt.
+    Control and format characters (escape codes, bidi overrides, zero-width and tag characters)
+    are removed. A category outside ``categories`` is dropped, so only the index check, which
+    passes ``(INDEX_CATEGORY,)``, can label a finding ``index``. Index findings are cleaned here too.
     """
     out: dict[str, str] = {}
     for key in _FINDING_KEYS:
         value = raw.get(key)
         if not isinstance(value, str):
             continue
-        value = " ".join(value.split())
+        value = _one_line(value)
         if len(value) > FINDING_FIELD_MAX:
             value = value[: FINDING_FIELD_MAX - 1] + "…"
         if value:
             out[key] = value
-    if out.get("category") not in CATEGORIES:
+    if out.get("category") not in categories:
         out.pop("category", None)
     if "file" not in out or "problem" not in out:
         return None
