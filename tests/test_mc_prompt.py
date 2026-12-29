@@ -91,6 +91,15 @@ def test_budget_smaller_than_label_keeps_plain_tail() -> None:
     assert conversation_text([user("abcdef")], 5) == "bcdef"
 
 
+def test_budget_leaving_no_room_after_label_keeps_plain_tail() -> None:
+    # Budget 7 leaves 0 characters after "USER: …"; body[-0:] would be the whole body.
+    assert conversation_text([user("abcdef")], 7) == " abcdef"
+
+
+def test_zero_budget_keeps_nothing() -> None:
+    assert conversation_text([user("abcdef")], 0) == ""
+
+
 def test_siblings_budget_and_index_first(tmp_path: Path) -> None:
     mem = tmp_path / "memory"
     mem.mkdir()
