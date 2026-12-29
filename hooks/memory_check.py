@@ -532,10 +532,7 @@ def user_name(env: Mapping[str, str]) -> str:
 
 
 def _with_name(template: str, name: str) -> str:
-    """Fill the ``{user_name}`` placeholder.
-
-    Not ``str.format``: the prompt contains literal JSON braces, which it would reject.
-    """
+    """Fill the ``{user_name}`` placeholder in ``FINDINGS_HEADER`` and the closing lines."""
     return template.replace("{user_name}", name)
 
 

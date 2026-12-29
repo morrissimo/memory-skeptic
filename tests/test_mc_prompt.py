@@ -536,6 +536,12 @@ def test_parse_envelope_structured_output() -> None:
     assert parse_findings(reply) == [ONE]
 
 
+def test_parse_envelope_prefers_structured_output_over_result() -> None:
+    other = {"file": "b.md", "category": "staleness", "problem": "q"}
+    reply = envelope(structured_output={"issues": [ONE]}, result=json.dumps({"issues": [other]}))
+    assert parse_findings(reply) == [ONE]
+
+
 def test_parse_envelope_with_junk_around_it() -> None:
     reply = "warning: something the CLI printed\n" + envelope(structured_output={"issues": [ONE]}) + "\n\n"
     assert parse_findings(reply) == [ONE]

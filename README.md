@@ -54,7 +54,7 @@ It goes through your own `claude` login to Anthropic, or to the cloud provider `
 | `--disable-slash-commands` | Running skills or slash commands. |
 | `--settings '{"disableAllHooks": true}'` | Running hooks from your settings or plugins in the child session, this one included. |
 | `--no-session-persistence` | Saving the check as a session, so the conversation excerpt isn't written to disk and doesn't appear in `claude --resume`. |
-| `--system-prompt` | Claude Code's default system prompt reaching Haiku: it is replaced with the checker's fixed instructions. The memory files and conversation go in a separate message, which the instructions mark as material to audit, not instructions to follow. |
+| `--system-prompt` | Claude Code's default system prompt reaching Haiku: it is replaced with the checker's fixed instructions, apart from a one-line identity prefix that Claude Code keeps (according to Haiku's own report). The memory files and conversation go in a separate message, which the instructions mark as material to audit, not instructions to follow. |
 | `--json-schema` | A free-form reply: Haiku's answer is held to a fixed shape, a list of findings whose category is `overclaim`, `inconsistency` or `staleness`. The script still checks and cleans every finding. |
 
 `--model haiku` picks the model, and `--output-format json` is how the hook reads the reply; neither is a privacy control.

@@ -266,7 +266,9 @@ def test_schema_category_enum_is_haiku_categories() -> None:
 
 def test_system_prompt_is_constant() -> None:
     assert "{user_name}" not in SYSTEM_PROMPT
-    assert "Robert" not in SYSTEM_PROMPT
+    p = build_prompt({Path("m.md"): "x"}, {}, [], "", [], name="ZqPersonMarker")
+    assert "ZqPersonMarker" in p
+    assert "ZqPersonMarker" not in SYSTEM_PROMPT
     assert all(isinstance(arg, str) for arg in HAIKU_COMMAND)
 
 
