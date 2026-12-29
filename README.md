@@ -61,7 +61,7 @@ The prompt is passed on standard input, not on the command line, so other proces
 
 `--safe-mode` doesn't turn off settings your organization manages (managed policy settings and managed plugins' hooks). Those still apply to the Haiku call, as they do to every Claude Code session.
 
-Logins that `claude` stores itself (`claude auth login`) work under `--safe-mode`. Credentials, providers or model overrides set only in a settings file, such as an `env` block or `apiKeyHelper`, are untested: if checks fail with `error:RuntimeError`, that may be why.
+`--safe-mode` keeps your auth and provider settings: `claude auth login`, an `apiKeyHelper`, and the `env` block in your user settings (for example `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` or `ANTHROPIC_DEFAULT_HAIKU_MODEL`). So checks go to the same account and gateway as your other sessions. If you set `ANTHROPIC_DEFAULT_HAIKU_MODEL`, checks use that model, because the hook asks for the `haiku` alias. Verified on Claude Code 2.1.358 with test credentials; Bedrock and Vertex, and these settings in project or managed settings files, were not tested.
 
 **What is kept locally.** Everything is in the state directory: `<config dir>/state/memory_check/` by default, where `<config dir>` is `CLAUDE_CONFIG_DIR` or `~/.claude`.
 
