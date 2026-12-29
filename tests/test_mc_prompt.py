@@ -62,6 +62,35 @@ def test_conversation_keeps_most_recent_within_budget() -> None:
     assert out.index("message number 98") < out.index("message number 99")
 
 
+def test_trimmed_message_keeps_user_label() -> None:
+    out = conversation_text([user("x" * 100)], 50)
+    assert out == "USER: …" + "x" * 43
+    assert len(out) == 50
+
+
+def test_trimmed_message_keeps_assistant_label() -> None:
+    out = conversation_text([user("short"), assistant(text("A" * 100))], 60)
+    assert out == "ASSISTANT: …" + "A" * 48
+    assert "USER" not in out
+
+
+def test_trimmed_message_keeps_the_tail() -> None:
+    out = conversation_text([user("HEAD" + "m" * 100 + "TAIL")], 40)
+    assert out.endswith("TAIL")
+    assert "HEAD" not in out
+
+
+def test_exact_fit_message_untouched() -> None:
+    line = "USER: " + "y" * 44
+    out = conversation_text([user("y" * 44)], len(line))
+    assert out == line
+    assert "…" not in out
+
+
+def test_budget_smaller_than_label_keeps_plain_tail() -> None:
+    assert conversation_text([user("abcdef")], 5) == "bcdef"
+
+
 def test_siblings_budget_and_index_first(tmp_path: Path) -> None:
     mem = tmp_path / "memory"
     mem.mkdir()

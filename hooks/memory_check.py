@@ -381,6 +381,17 @@ def _record_lines(record: dict) -> list[str]:
     return []
 
 
+def _keep_tail(line: str, budget: int) -> str:
+    """Cut a conversation line to ``budget`` characters: its label, an ellipsis, then the end of its text."""
+    label, sep, body = line.partition(": ")
+    room = budget - len(label) - len(sep) - 1  # 1 for the "…"
+    if not sep or room <= 0:
+        # No label, or no room for one: the plain tail, as before.
+        # (room == 0 also lands here: body[-0:] would be the whole body.)
+        return line[-budget:] if budget > 0 else ""
+    return f"{label}{sep}…{body[-room:]}"
+
+
 def conversation_text(records: list[dict], budget: int) -> str:
     """The most recent user/assistant text that fits in ``budget`` characters, oldest first."""
     lines = [line for rec in records for line in _record_lines(rec)]
@@ -391,7 +402,7 @@ def conversation_text(records: list[dict], budget: int) -> str:
         if used + cost > budget:
             if not kept:
                 # A single huge latest message: keep its tail.
-                kept.append(line[-budget:])
+                kept.append(_keep_tail(line, budget))
             break
         kept.append(line)
         used += cost
