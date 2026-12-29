@@ -491,6 +491,13 @@ def test_stop_with_missing_transcript_logs_transcript_missing(tmp_path: Path, en
     assert log_text(env).split("\t")[1:3] == ["s1", "main"]
 
 
+def test_directory_transcript_path_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(tmp_path), env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["transcript missing"]
+
+
 def test_subagent_with_missing_transcript_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
     hook_input = {
         "session_id": "s1",
