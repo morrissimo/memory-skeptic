@@ -432,20 +432,23 @@ def read_siblings(memory_dir: Path, exclude: set[Path], budget: int) -> dict[Pat
     return out
 
 
-def read_written(written: list[Path], per_file: int, total: int) -> dict[Path, str]:
+def read_written(written: list[Path], per_file: int, total: int) -> tuple[dict[Path, str], int, int]:
     """This turn's written memory files, in order, each cut to fit the budgets.
 
     Each file gets ``min(per_file, what is left of total)`` characters. A longer
     file keeps its head plus a ``[truncated: …]`` line; a file with nothing left
     is not opened and is shown only as a marker. Markers don't count toward
     the budgets. Read errors propagate to the caller.
+
+    Returns the bodies, the number of files cut, and the number of files hidden.
     """
     out: dict[Path, str] = {}
-    used = 0
+    used = cut = hidden = 0
     for path in written:
         allowance = min(per_file, total - used)
         if allowance <= 0:
             out[path] = "[truncated: this file is not shown]"
+            hidden += 1
             continue
         with path.open(encoding="utf-8", errors="replace") as f:
             # One extra character tells "exactly allowance" apart from "longer".
@@ -453,10 +456,11 @@ def read_written(written: list[Path], per_file: int, total: int) -> dict[Path, s
         if len(body) > allowance:
             body = body[:allowance]
             out[path] = f"{body}\n[truncated: only the first {allowance} characters of this file are shown]"
+            cut += 1
         else:
             out[path] = body
         used += len(body)
-    return out
+    return out, cut, hidden
 
 
 # Markdown link targets like (feedback_x.md) or (./feedback_x.md).
@@ -895,6 +899,10 @@ def main(
         if transcript is None:
             log(state_dir, now, session_id, agent_id, "no transcript")
             return 0
+        if not transcript.is_file():
+            # e.g. a --no-session-persistence session: Stop fires, but no transcript is ever written.
+            log(state_dir, now, session_id, agent_id, "transcript missing")
+            return 0
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
@@ -963,7 +971,9 @@ def _check(
         log(state_dir, now, session_id, agent_id, "no time")
         return 0
 
-    bodies = read_written(written, WRITTEN_FILE_BUDGET, WRITTEN_BUDGET)
+    bodies, cut, hidden = read_written(written, WRITTEN_FILE_BUDGET, WRITTEN_BUDGET)
+    # Appended to the final outcome so the log shows Haiku saw only part of this turn's writes.
+    partial = f" (partial: {cut} cut, {hidden} hidden)" if cut or hidden else ""
     siblings: dict[Path, str] = {}
     listing: list[str] = []
     for memory_dir in dict.fromkeys(p.parent for p in written):
@@ -983,7 +993,7 @@ def _check(
     if not findings:
         rounds["last_findings"] = []
         save_rounds(rpath, rounds)
-        log(state_dir, now, session_id, agent_id, "clean")
+        log(state_dir, now, session_id, agent_id, "clean" + partial)
         return 0
 
     # Index findings come first, so the cap never cuts the certain ones.
@@ -994,7 +1004,7 @@ def _check(
     reason = format_reason(
         shown, rounds["rounds"], is_subagent=agent_id is not None, name=name, omitted=len(findings) - len(shown)
     )
-    log(state_dir, now, session_id, agent_id, f"issues:{len(findings)}")
+    log(state_dir, now, session_id, agent_id, f"issues:{len(findings)}" + partial)
     prune_rounds(state_dir, now)
     if agent_id is not None:
         stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
