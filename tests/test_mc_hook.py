@@ -445,6 +445,84 @@ def test_subagent_without_transcript_logs_no_transcript(env: dict[str, str]) -> 
     assert log_text(env).split("\t")[1:3] == ["s1", "a7"]
 
 
+# --- #22: partial checks and missing transcripts in the log ---
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome"),
+    [(CLEAN, "clean (partial: 1 cut, 0 hidden)"), (ISSUE, "issues:1 (partial: 1 cut, 0 hidden)")],
+)
+def test_cut_file_marks_outcome_partial(tmp_path: Path, env: dict[str, str], reply: str, outcome: str) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_001)])
+    run(stop_input(t), env, FakeRunner(reply))
+    assert outcomes(env) == ["start", outcome]
+
+
+def test_hidden_file_marks_outcome_partial(tmp_path: Path, env: dict[str, str]) -> None:
+    files = [memory_file(tmp_path, f"{n}.md", "x" * 10_000) for n in "abcd"]
+    # memory_file indexes only the last file it wrote; index all four so the index check stays quiet.
+    (files[0].parent / "MEMORY.md").write_text("".join(f"- [{f.stem}]({f.name}) — test\n" for f in files))
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", files)
+    run(stop_input(t), env, FakeRunner(CLEAN))
+    assert outcomes(env) == ["start", "clean (partial: 0 cut, 1 hidden)"]
+
+
+def test_file_at_the_limit_is_not_partial(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_000)])
+    run(stop_input(t), env, FakeRunner(CLEAN))
+    assert outcomes(env) == ["start", "clean"]
+
+
+def test_unparseable_stays_bare_and_final_outcome_is_partial(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_001)])
+    run(stop_input(t), env, FakeRunner("not json"))
+    assert outcomes(env) == ["start", "unparseable", "clean (partial: 1 cut, 0 hidden)"]
+
+
+def test_stop_with_missing_transcript_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
+    runner = FakeRunner(ISSUE)
+    assert run(stop_input(tmp_path / "absent.jsonl"), env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["transcript missing"]
+    assert log_text(env).split("\t")[1:3] == ["s1", "main"]
+
+
+def test_subagent_with_missing_transcript_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
+    hook_input = {
+        "session_id": "s1",
+        "hook_event_name": "SubagentStop",
+        "agent_id": "a7",
+        "transcript_path": str(tmp_path / "s1.jsonl"),
+        "agent_transcript_path": str(tmp_path / "absent.jsonl"),
+    }
+    runner = FakeRunner(ISSUE)
+    assert run(hook_input, env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["transcript missing"]
+    assert log_text(env).split("\t")[1:3] == ["s1", "a7"]
+
+
+def test_subagent_fallback_layout_missing_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
+    main_transcript = tmp_path / "s1.jsonl"
+    write_transcript(main_transcript, "p1", [memory_file(tmp_path)])
+    hook_input = {
+        "session_id": "s1",
+        "hook_event_name": "SubagentStop",
+        "agent_id": "a7",
+        "transcript_path": str(main_transcript),
+    }
+    runner = FakeRunner(ISSUE)
+    assert not (tmp_path / "s1" / "subagents" / "agent-a7.jsonl").exists()
+    assert run(hook_input, env, runner) == (0, "", "")
+    assert runner.prompts == []
+    assert outcomes(env) == ["transcript missing"]
+    assert log_text(env).split("\t")[1:3] == ["s1", "a7"]
+
+
 def haiku_issues(n: int, file: str = "m.md") -> str:
     """A Haiku reply with ``n`` distinct issues against ``file``."""
     return json.dumps({"issues": [{"file": file, "category": "overclaim", "problem": f"haiku {i}"} for i in range(n)]})
