@@ -416,6 +416,80 @@ def test_cli_end_to_end_with_fake_claude(tmp_path: Path, env: dict[str, str]) ->
     assert "round 1/5" in proc.stderr
 
 
+def envelope(**fields: object) -> str:
+    """A ``claude -p --output-format json`` result envelope with ``fields`` on top of the success defaults."""
+    base: dict[str, object] = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 2}
+    return json.dumps({**base, **fields})
+
+
+def fake_claude(tmp_path: Path, reply: str, exit_code: int = 0) -> Path:
+    """A fake ``claude`` that records its argv and stdin, prints ``reply`` and exits ``exit_code``; returns its dir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "reply.txt").write_text(reply)
+    fake = bin_dir / "claude"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{tmp_path / 'argv.txt'}'\n"
+        f"cat > '{tmp_path / 'stdin.txt'}'\n"
+        f"cat '{tmp_path / 'reply.txt'}'\n"
+        f"exit {exit_code}\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return bin_dir
+
+
+def run_hook_cli(bin_dir: Path, transcript: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run the hook script as Claude Code would, with ``bin_dir`` first on PATH."""
+    return subprocess.run(
+        ["uv", "run", "--no-project", "--script", str(HOOK)],
+        input=json.dumps(stop_input(transcript)),
+        capture_output=True,
+        text=True,
+        env={**os.environ, **env, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        timeout=120,
+    )
+
+
+def test_cli_end_to_end_with_envelope(tmp_path: Path, env: dict[str, str]) -> None:
+    """The real argv carries the new flags and nothing of the user's: no name, memory or conversation text."""
+    markers = {"name": "ZqNameMarker", "memory": "ZqMemoryMarker", "conversation": "ZqConversationMarker"}
+    bin_dir = fake_claude(tmp_path, envelope(structured_output=json.loads(ISSUE), result=ISSUE))
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path, body=f"Pat said {markers['memory']}")])
+    recs = [json.loads(line) for line in t.read_text().splitlines()]
+    recs[0]["message"]["content"] = f"please remember {markers['conversation']}"
+    t.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    proc = run_hook_cli(bin_dir, t, {**env, "CC_MEMORY_CHECK_USER_NAME": markers["name"]})
+    assert proc.returncode == 2, proc.stderr
+    assert "round 1/5" in proc.stderr
+    argv = (tmp_path / "argv.txt").read_text()
+    for flag in ("--json-schema", "--system-prompt", "--output-format"):
+        assert flag in argv.splitlines()
+    stdin = (tmp_path / "stdin.txt").read_text()
+    for marker in markers.values():
+        assert marker in stdin
+        assert marker not in argv
+
+
+def test_schema_failure_envelope_logs_unparseable(tmp_path: Path, env: dict[str, str]) -> None:
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    prose = 'I tried `{"why": "the schema"}` three times but could not produce output matching it.'
+    assert run(stop_input(t), env, FakeRunner(envelope(num_turns=5, result=prose))) == (0, "", "")
+    assert outcomes(env) == ["start", "unparseable", "clean"]
+
+
+def test_nonzero_exit_with_envelope_logs_error(tmp_path: Path, env: dict[str, str]) -> None:
+    """run_haiku raises on a non-zero exit before anything is parsed, even if stdout holds findings."""
+    bin_dir = fake_claude(tmp_path, envelope(structured_output=json.loads(ISSUE)), exit_code=1)
+    t = tmp_path / "t.jsonl"
+    write_transcript(t, "p1", [memory_file(tmp_path)])
+    proc = run_hook_cli(bin_dir, t, env)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    assert outcomes(env)[-1] == "error:RuntimeError"
+
+
 def test_huge_written_memory_is_truncated_in_prompt(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 50_000)])

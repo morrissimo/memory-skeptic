@@ -9,7 +9,7 @@ from memory_check import (
     FINDING_FIELD_MAX,
     HAIKU_CATEGORIES,
     MAX_FINDINGS,
-    PROMPT_INSTRUCTIONS,
+    SYSTEM_PROMPT,
     WRITTEN_BUDGET,
     WRITTEN_FILE_BUDGET,
     build_prompt,
@@ -128,16 +128,47 @@ def test_prompt_contains_memory_and_conversation(tmp_path: Path) -> None:
     assert "USER: I like tabs here" in p
     assert "- [M](m.md)" in p
     for cat in ("overclaim", "inconsistency", "staleness"):
-        assert cat in p
-    assert '"issues"' in p
-    assert "already responded" not in p
+        assert cat in SYSTEM_PROMPT
+    assert "=== PREVIOUS FINDINGS ===" not in p
 
 
 def test_prompt_includes_previous_findings_section_only_when_present(tmp_path: Path) -> None:
     prev = [{"file": "m.md", "category": "overclaim", "problem": "said once, not always"}]
     p = build_prompt({tmp_path / "m.md": "x"}, {}, [], "", prev)
-    assert "already responded" in p
+    assert "=== PREVIOUS FINDINGS ===" in p
     assert "said once, not always" in p
+
+
+SECTIONS = (
+    "THE PERSON",
+    "WRITTEN MEMORY",
+    "ALL FILES IN THE MEMORY DIRECTORY",
+    "SIBLING MEMORIES",
+    "PREVIOUS FINDINGS",
+    "RECENT CONVERSATION",
+)
+
+
+def test_system_prompt_carries_previous_findings_guidance() -> None:
+    assert "already responded" in SYSTEM_PROMPT
+    assert "do not repeat the finding" in SYSTEM_PROMPT
+    for section in SECTIONS:
+        assert section in SYSTEM_PROMPT
+
+
+def test_prompt_has_no_instructions(tmp_path: Path) -> None:
+    prev = [{"file": "m.md", "category": "overclaim", "problem": "p"}]
+    p = build_prompt({tmp_path / "m.md": "x"}, {tmp_path / "s.md": "y"}, ["m.md"], "USER: hi", prev)
+    for phrase in ("Check each WRITTEN MEMORY", "already responded", "do not repeat", "check these", "context only"):
+        assert phrase not in p
+
+
+def test_prompt_sections_in_order(tmp_path: Path) -> None:
+    prev = [{"file": "m.md", "problem": "p"}]
+    p = build_prompt({tmp_path / "m.md": "x"}, {}, [], "", prev, name="Ada")
+    assert p.startswith("=== THE PERSON ===\nAda\n")
+    positions = [p.index(f"=== {s} ===") for s in SECTIONS]
+    assert positions == sorted(positions)
 
 
 def test_parse_plain_json() -> None:
@@ -226,9 +257,9 @@ def test_user_name_whitespace() -> None:
     assert user_name({}) == "the user"
 
 
-def test_prompt_keeps_json_example() -> None:
+def test_prompt_has_no_name_placeholder() -> None:
+    assert "{user_name}" not in SYSTEM_PROMPT
     for p in (_prompt(), _prompt("Ada")):
-        assert '{"issues": []}' in p
         assert "{user_name}" not in p
 
 
@@ -296,7 +327,7 @@ def test_prompt_shows_truncated_body_and_instructions_explain_it(tmp_path: Path)
     f = _md(tmp_path, "a.md", "y" * 50)
     bodies, _, _ = read_written([f], 20, 1_000)
     assert "[truncated:" in build_prompt(bodies, {}, [], "", [])
-    assert "[truncated" in PROMPT_INSTRUCTIONS
+    assert "[truncated" in SYSTEM_PROMPT
 
 
 class _RecordingPath:
@@ -487,3 +518,56 @@ def test_parse_drops_entry_that_is_only_control_chars() -> None:
 
 def test_parse_category_cleaned_before_whitelist() -> None:
     assert _parse_field("category", "over\u200bclaim")["category"] == "overclaim"
+
+
+# --- #6: the CLI's --output-format json envelope ---
+
+ONE = {"file": "a.md", "category": "overclaim", "problem": "p"}
+
+
+def envelope(**fields: object) -> str:
+    """A ``claude -p --output-format json`` result envelope with ``fields`` on top of the success defaults."""
+    base: dict[str, object] = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 2}
+    return json.dumps({**base, **fields})
+
+
+def test_parse_envelope_structured_output() -> None:
+    reply = envelope(structured_output={"issues": [ONE]}, result=json.dumps({"issues": [ONE]}))
+    assert parse_findings(reply) == [ONE]
+
+
+def test_parse_envelope_prefers_structured_output_over_result() -> None:
+    other = {"file": "b.md", "category": "staleness", "problem": "q"}
+    reply = envelope(structured_output={"issues": [ONE]}, result=json.dumps({"issues": [other]}))
+    assert parse_findings(reply) == [ONE]
+
+
+def test_parse_envelope_with_junk_around_it() -> None:
+    reply = "warning: something the CLI printed\n" + envelope(structured_output={"issues": [ONE]}) + "\n\n"
+    assert parse_findings(reply) == [ONE]
+
+
+def test_parse_envelope_falls_back_to_result_text() -> None:
+    fenced = "```json\n" + json.dumps({"issues": [ONE]}) + "\n```"
+    assert parse_findings(envelope(result=fenced)) == [ONE]
+    assert parse_findings(envelope(structured_output="oops", result=fenced)) == [ONE]
+
+
+def test_parse_envelope_schema_failure_is_none() -> None:
+    # The shape seen when Haiku can't satisfy the schema: success, no structured_output, prose result.
+    prose = 'I tried `{"why": "the schema"}` three times but could not produce output matching it.'
+    reply = envelope(num_turns=5, result=prose)
+    assert parse_findings(reply) is None
+
+
+def test_parse_envelope_error_is_none() -> None:
+    assert parse_findings(envelope(is_error=True, structured_output={"issues": [ONE]})) is None
+
+
+def test_parse_envelope_without_output_is_none() -> None:
+    assert parse_findings(envelope(result="I can't help with that")) is None
+
+
+def test_parse_envelope_findings_are_cleaned() -> None:
+    raw = {"file": "a.md", "problem": "line one\nline two", "extra": "x"}
+    assert parse_findings(envelope(structured_output={"issues": [raw]})) == [{"file": "a.md", "problem": "line one line two"}]

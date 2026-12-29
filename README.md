@@ -16,13 +16,13 @@ The hook also checks the `MEMORY.md` index itself, with no model involved. Each 
 
 It is silent unless something is wrong. In the main session it runs in the background after Claude stops (an `asyncRewake` hook). On findings it exits 2, which wakes Claude with them: you see a single "Stop hook feedback" line, then Claude explains each finding and fixes or defends the memory. In subagents it runs synchronously and blocks the subagent's stop instead, so the findings land in the subagent's final report. The back-and-forth is capped at 5 rounds per prompt.
 
-Findings reach Claude labelled as an automated checker's claims to verify, not as instructions. Each part of every finding (file, category, claim, problem, suggestion), from Haiku or from the `MEMORY.md` check, is cut to one line of at most 300 characters, with control characters and invisible formatting characters (zero-width characters, text-direction overrides) removed. Only the hook's own `MEMORY.md` check can label a finding `[index]`; a Haiku finding that claims that label is shown as `[issue]`. At most 8 findings are passed on per round; any others come back in the next round if they still apply. Findings from the deterministic `MEMORY.md` check always come first, so while there are 8 or more of them, Haiku's findings stay hidden until the index is fixed.
+Haiku's instructions go in its system prompt, apart from the memory and conversation text, and its reply is held to a fixed shape. That makes it harder for text in a memory file or the conversation to redirect the checker, but not impossible, so findings reach Claude labelled as an automated checker's claims to verify, not as instructions. Each part of every finding (file, category, claim, problem, suggestion), from Haiku or from the `MEMORY.md` check, is cut to one line of at most 300 characters, with control characters and invisible formatting characters (zero-width characters, text-direction overrides) removed. Only the hook's own `MEMORY.md` check can label a finding `[index]`; a Haiku finding that claims that label is shown as `[issue]`. At most 8 findings are passed on per round; any others come back in the next round if they still apply. Findings from the deterministic `MEMORY.md` check always come first, so while there are 8 or more of them, Haiku's findings stay hidden until the index is fixed.
 
 ## Requirements
 
 - macOS or Linux. Windows is untested; see [Windows](#windows).
 - [`uv`](https://docs.astral.sh/uv/). The hook is a single stdlib-only Python script (3.12+) run with `uv run --script`.
-- Claude Code with `asyncRewake` hook support and the `--safe-mode` flag. Tested on 2.1.353; the minimum version isn't known. If your `claude` doesn't accept `--safe-mode`, every check that calls Haiku will most likely fail and log `error:RuntimeError` (untested). Run `claude --help` and look for `--safe-mode` to check.
+- Claude Code with `asyncRewake` hook support and the `--safe-mode`, `--system-prompt` and `--json-schema` flags. Tested on 2.1.358; the minimum version isn't known. If your `claude` doesn't accept one of these flags, it exits with an unknown-option error, and every check that calls Haiku logs `error:RuntimeError`. Run `claude --help` and look for `--safe-mode`, `--system-prompt` and `--json-schema` to check.
 - The `claude` CLI, logged in. Haiku runs through `claude -p` on whatever account `claude` is logged in to, so no separate API key is needed. If that's an API key or a cloud provider rather than a subscription, the checks are billed to it.
 - `curl`, to download the script.
 
@@ -37,8 +37,10 @@ Checks run only on turns that wrote memory. Each check is one Haiku call of roug
 - the memory files Claude wrote in that turn, and the other memory files in the same folder
 - the full paths of those files, which include your home folder and user name
 - an excerpt of the conversation, including a one-line summary of each tool call Claude made: the tool name plus its path, command, URL or search query, up to 200 characters. A secret typed into a command can end up here. If the session was compacted, the excerpt can include Claude Code's summary of the earlier conversation, labelled as a summary.
-- the checker's instructions, with your `CC_MEMORY_CHECK_USER_NAME` if you set one
+- the checker's fixed instructions (`SYSTEM_PROMPT` in the script, public in this repo), passed on the command line
+- your `CC_MEMORY_CHECK_USER_NAME`, if you set one, at the top of the message on standard input
 - after the first round, the previous findings
+- Claude Code's own context for the session, which includes the email address of the logged-in account, the date and some environment details. Claude Code adds this, not the hook, and earlier versions of the hook sent it too. The evidence is Haiku's own answer when asked to describe its context (two runs on Claude Code 2.1.358), not a captured request, so the exact contents are unconfirmed. Whether the environment details include the working directory (the state directory's path) is unknown; the paths in the memory files already show your home folder either way.
 
 It goes through your own `claude` login to Anthropic, or to the cloud provider `claude` is set up for. The hook itself makes no other network calls. (`uv` may download Python the first time it runs the script, and `claude` makes its own background calls, as in any session.)
 
@@ -46,18 +48,22 @@ It goes through your own `claude` login to Anthropic, or to the cloud provider `
 
 | Flag | What it prevents |
 | :- | :- |
-| `--safe-mode` | Loading your `CLAUDE.md` files, skills, installed plugins, hooks, MCP servers, custom commands and agents, and output styles. Without it, Claude Code adds your `~/.claude/CLAUDE.md` to Haiku's context. |
-| `--tools ""` | Haiku using any built-in tool: it can't read files, run commands or fetch URLs. |
+| `--safe-mode` | Loading your `CLAUDE.md` files, skills, hooks, MCP servers, custom commands and agents, and output styles. Without it, Claude Code adds your `~/.claude/CLAUDE.md` to Haiku's context. Claude Code documents that it also disables installed plugins. On 2.1.358 no skills, commands or MCP servers were present in the child, but Claude Code's start-up event still lists your installed plugins; whether a listed plugin is loaded hasn't been investigated. |
+| `--tools ""` | Haiku using any built-in tool: it can't read files, run commands or fetch URLs. The one exception is `StructuredOutput`, which `--json-schema` adds and which only returns the reply. |
 | `--strict-mcp-config` | Loading MCP servers from your user or project config. Claude Code's own built-in MCP servers are exempt from this flag. |
 | `--disable-slash-commands` | Running skills or slash commands. |
 | `--settings '{"disableAllHooks": true}'` | Running hooks from your settings or plugins in the child session, this one included. |
 | `--no-session-persistence` | Saving the check as a session, so the conversation excerpt isn't written to disk and doesn't appear in `claude --resume`. |
+| `--system-prompt` | Claude Code's default system prompt reaching Haiku: it is replaced with the checker's fixed instructions, apart from a one-line identity prefix that Claude Code keeps (according to Haiku's own report). The memory files and conversation go in a separate message, which the instructions mark as material to audit, not instructions to follow. |
+| `--json-schema` | A free-form reply: Haiku's answer is held to a fixed shape, a list of findings whose category is `overclaim`, `inconsistency` or `staleness`. The script still checks and cleans every finding. |
 
-`--model haiku` picks the model; it isn't a privacy control. Tested on Claude Code 2.1.353: with these flags, Haiku reported no tools of any kind and no `CLAUDE.md` content.
+`--model haiku` picks the model, and `--output-format json` is how the hook reads the reply; neither is a privacy control.
+
+With these flags Haiku has exactly one tool, `StructuredOutput`, which `--json-schema` adds and which only returns the reply. Haiku can't read files, run commands or fetch URLs. This comes from Claude Code's own start-up event on 2.1.358 (`"tools": ["StructuredOutput"]`, with no MCP servers, skills or slash commands), not from asking the model. That no `CLAUDE.md` content reaches Haiku is Haiku's own report (on 2.1.353 and 2.1.358), not a captured request.
 
 Most of these flags overlap on purpose, so tools, MCP servers and hooks stay off if one flag stops working in a future Claude Code version. `--safe-mode` is the only one that keeps `CLAUDE.md` out.
 
-The prompt is passed on standard input, not on the command line, so other processes can't read it from the process list. The child also gets `CC_MEMORY_CHECK_CHILD=1`, so this hook exits immediately if anything runs it inside its own child session.
+The memory text, the conversation excerpt and your name are passed on standard input, not on the command line, so other processes can't read them from the process list. The checker's fixed instructions and the reply schema are on the command line; they contain nothing of yours. The child also gets `CC_MEMORY_CHECK_CHILD=1`, so this hook exits immediately if anything runs it inside its own child session.
 
 `--safe-mode` doesn't turn off settings your organization manages (managed policy settings and managed plugins' hooks). Those still apply to the Haiku call, as they do to every Claude Code session.
 

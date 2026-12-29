@@ -10,10 +10,12 @@ import pytest
 import memory_check
 from memory_check import (
     FINDING_FIELD_MAX,
+    FINDINGS_SCHEMA,
+    HAIKU_CATEGORIES,
     INDEX_CATEGORY,
     MAX_ROUNDS,
     HAIKU_COMMAND,
-    PROMPT_INSTRUCTIONS,
+    SYSTEM_PROMPT,
     _record_lines,
     build_prompt,
     conversation_text,
@@ -116,8 +118,8 @@ def test_index_findings_keep_index_category(tmp_path: Path) -> None:
 def test_prompt_lists_all_files_and_drops_index_category(tmp_path: Path) -> None:
     p = build_prompt({tmp_path / "m.md": "x"}, {}, ["MEMORY.md", "a.md", "zz_last.md"], "", [])
     assert "zz_last.md" in p
-    assert "index:" not in p
-    assert "may be truncated" in p
+    assert "index:" not in SYSTEM_PROMPT
+    assert "may be truncated" in SYSTEM_PROMPT
 
 
 def test_siblings_skip_big_file_and_continue(tmp_path: Path) -> None:
@@ -243,6 +245,33 @@ def test_haiku_child_skips_user_customizations() -> None:
     assert HAIKU_COMMAND[tools + 1] == ""
 
 
+def _flag_value(flag: str) -> str:
+    """The argument that follows ``flag`` in HAIKU_COMMAND."""
+    return HAIKU_COMMAND[HAIKU_COMMAND.index(flag) + 1]
+
+
+def test_haiku_command_has_system_prompt_and_schema() -> None:
+    assert _flag_value("--system-prompt") == SYSTEM_PROMPT
+    assert json.loads(_flag_value("--json-schema")) == FINDINGS_SCHEMA
+    assert _flag_value("--output-format") == "json"
+
+
+def test_schema_category_enum_is_haiku_categories() -> None:
+    item = FINDINGS_SCHEMA["properties"]["issues"]["items"]
+    enum = item["properties"]["category"]["enum"]
+    assert enum == list(HAIKU_CATEGORIES)
+    assert INDEX_CATEGORY not in enum
+    assert item["required"] == ["file", "problem"]
+
+
+def test_system_prompt_is_constant() -> None:
+    assert "{user_name}" not in SYSTEM_PROMPT
+    p = build_prompt({Path("m.md"): "x"}, {}, [], "", [], name="ZqPersonMarker")
+    assert "ZqPersonMarker" in p
+    assert "ZqPersonMarker" not in SYSTEM_PROMPT
+    assert all(isinstance(arg, str) for arg in HAIKU_COMMAND)
+
+
 # --- asyncRewake wake-ups recorded as user records (seen live, Claude Code 2.1.341) ---
 
 REWAKE_TEXT = (
@@ -338,9 +367,7 @@ def test_tool_summary_truncates_long_commands() -> None:
 
 
 def test_prompt_explains_action_lines() -> None:
-    from memory_check import PROMPT_INSTRUCTIONS
-
-    assert "ASSISTANT ACTION" in PROMPT_INSTRUCTIONS
+    assert "ASSISTANT ACTION" in SYSTEM_PROMPT
 
 
 # --- #1: a compaction summary is not a turn boundary, but stays in the excerpt as SUMMARY: ---
@@ -435,12 +462,13 @@ def test_two_summaries_in_one_turn(tmp_path: Path) -> None:
 
 
 def test_prompt_explains_summary_lines() -> None:
-    assert "SUMMARY:" in PROMPT_INSTRUCTIONS
-    # The new paragraph names the person, so the placeholder must be filled in.
+    assert "SUMMARY:" in SYSTEM_PROMPT
+    # The system prompt is on the command line, so it says "the person"; the name is only in the message.
+    assert "it is not the person's own words" in SYSTEM_PROMPT
+    assert "do not treat its wording as a quote from the person" in SYSTEM_PROMPT
     p = build_prompt({Path("m.md"): "x"}, {}, [], "", [], name="Pat")
     assert "{user_name}" not in p
-    assert "it is not Pat's own words" in p
-    assert "do not treat its wording as a quote from Pat" in p
+    assert "=== THE PERSON ===\nPat" in p
 
 
 def test_main_checks_pre_compaction_write(tmp_path: Path) -> None:
