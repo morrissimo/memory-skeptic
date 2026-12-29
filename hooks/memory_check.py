@@ -42,6 +42,7 @@ ROUNDS_MAX_AGE = 86400
 # count as a new prompt, or every block would reset the round counter.
 # User-type records that Claude Code injects rather than the person typing them: sync
 # hook feedback, asyncRewake / background-task wake-ups, and local command output.
+# Compaction summaries are injected too, but detected by their isCompactSummary flag.
 HOOK_FEEDBACK_PREFIXES = (
     "Stop hook feedback",
     "SubagentStop hook feedback",
@@ -128,8 +129,8 @@ def _content(record: dict) -> Any:
 
 
 def is_genuine_prompt(record: dict) -> bool:
-    """True if the record is a prompt the person typed (not a tool result or meta)."""
-    if record.get("type") != "user" or record.get("isMeta") is True:
+    """True if the record is a prompt the person typed (not a tool result, meta record or compaction summary)."""
+    if record.get("type") != "user" or record.get("isMeta") is True or record.get("isCompactSummary") is True:
         return False
     origin = record.get("origin")
     # Newer transcripts tag who produced a user record; only "human" is a prompt.
@@ -355,15 +356,20 @@ def _action_line(block: dict) -> str:
 
 
 def _record_lines(record: dict) -> list[str]:
-    """Readable conversation lines for one record: prompts, assistant text, and tool-call summaries."""
+    """Readable conversation lines for one record: prompts, compaction summaries, assistant text, and tool-call summaries."""
     content = _content(record)
     if record.get("type") == "user":
-        if not is_genuine_prompt(record):
+        # A compaction summary is evidence of the earlier conversation, but not the person's words.
+        is_summary = record.get("isCompactSummary") is True
+        if not is_summary and not is_genuine_prompt(record):
             return []
+        label = "SUMMARY" if is_summary else "USER"
         if isinstance(content, str):
-            return [f"USER: {content.strip()}"]
+            return [f"{label}: {content.strip()}"]
+        if not isinstance(content, list):
+            return []
         return [
-            f"USER: {b['text'].strip()}"
+            f"{label}: {b['text'].strip()}"
             for b in content
             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
         ]
@@ -393,7 +399,7 @@ def _keep_tail(line: str, budget: int) -> str:
 
 
 def conversation_text(records: list[dict], budget: int) -> str:
-    """The most recent user/assistant text that fits in ``budget`` characters, oldest first."""
+    """The most recent conversation text that fits in ``budget`` characters, oldest first."""
     lines = [line for rec in records for line in _record_lines(rec)]
     kept: list[str] = []
     used = 0
@@ -553,6 +559,10 @@ In RECENT CONVERSATION, "ASSISTANT ACTION:" lines are tool calls the assistant \
 actually made (tool name plus file path or command; contents omitted). A Write or \
 Edit to a path is evidence that file was created or changed; do not report a claim \
 about a file as unsupported when an action shows the assistant wrote it.
+
+A "SUMMARY:" line is a summary of earlier conversation, written by Claude Code when \
+it compacted the session. It is evidence of what was said earlier, but it is not \
+{user_name}'s own words: do not treat its wording as a quote from {user_name}.
 
 A WRITTEN MEMORY ending in a "[truncated: …]" line was cut to fit. Judge only the \
 text shown; do not report the truncation or guess at the rest.

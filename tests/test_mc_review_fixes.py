@@ -13,7 +13,11 @@ from memory_check import (
     INDEX_CATEGORY,
     MAX_ROUNDS,
     HAIKU_COMMAND,
+    PROMPT_INSTRUCTIONS,
+    _record_lines,
     build_prompt,
+    conversation_text,
+    current_turn,
     index_findings,
     is_genuine_prompt,
     main,
@@ -247,6 +251,16 @@ REWAKE_TEXT = (
 )
 
 
+# Compaction records, shaped as Claude Code 2.1.142–2.1.352 writes them (synthetic text).
+COMPACT_BOUNDARY = {"type": "system", "subtype": "compact_boundary", "isMeta": True, "content": "Conversation compacted"}
+
+
+def compact_summary(uuid: str = "cs1", text: str = "This session is being continued from a previous conversation. SUMMARY-BODY") -> dict:
+    """A compaction summary as Claude Code records it: a user record carrying two flags."""
+    return {"type": "user", "uuid": uuid, "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+            "promptId": "synthetic", "message": {"role": "user", "content": text}}
+
+
 def test_task_notification_origin_not_prompt() -> None:
     rec = {"type": "user", "origin": {"kind": "task-notification", "producer": "session-task"}, "message": {"content": REWAKE_TEXT}}
     assert not is_genuine_prompt(rec)
@@ -327,3 +341,160 @@ def test_prompt_explains_action_lines() -> None:
     from memory_check import PROMPT_INSTRUCTIONS
 
     assert "ASSISTANT ACTION" in PROMPT_INSTRUCTIONS
+
+
+# --- #1: a compaction summary is not a turn boundary, but stays in the excerpt as SUMMARY: ---
+
+
+def _prompt(uuid: str, text: str = "hi") -> dict:
+    """A genuine user prompt record."""
+    return {"type": "user", "uuid": uuid, "message": {"content": text}}
+
+
+def _write(path: Path | str, tool: str = "Write") -> dict:
+    """An assistant record calling a file-writing tool on ``path``."""
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": tool, "input": {"file_path": str(path)}}]}}
+
+
+def _say(text: str = "ok") -> dict:
+    """An assistant text record."""
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def _transcript(tmp_path: Path, recs: list[dict]) -> Path:
+    """Write records as a JSONL transcript and return its path."""
+    t = tmp_path / "t.jsonl"
+    t.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    return t
+
+
+def _indexed_memory(tmp_path: Path) -> Path:
+    """A memory file linked from MEMORY.md, so the index check stays clean."""
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    (m.parent / "MEMORY.md").write_text("- [M](m.md)\n")
+    return m
+
+
+def test_compact_summary_not_a_prompt() -> None:
+    assert not is_genuine_prompt(compact_summary())
+    # The flag identifies a summary, not its opening words.
+    assert not is_genuine_prompt(compact_summary(text="<some-tag>other opening"))
+
+
+def test_current_turn_spans_compaction() -> None:
+    records = [_prompt("A"), _write("/x"), COMPACT_BOUNDARY, compact_summary(), _write("/y")]
+    assert current_turn(records) == ("A", records[1:])
+
+
+def test_scan_finds_pre_compaction_write(tmp_path: Path) -> None:
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    t = _transcript(tmp_path, [_prompt("p1", "PRE-COMPACTION-PROMPT"), _write(m), COMPACT_BOUNDARY, compact_summary(), _say()])
+    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
+    assert prompt_uuid == "p1" and written == [m]
+    text = conversation_text(recent, 30_000)
+    assert "USER: PRE-COMPACTION-PROMPT" in text
+    assert any(line.startswith("SUMMARY: This session") for line in text.splitlines())
+    assert "USER: This session" not in text
+
+
+def test_summary_line_is_labelled() -> None:
+    assert _record_lines(compact_summary()) == [
+        "SUMMARY: This session is being continued from a previous conversation. SUMMARY-BODY"
+    ]
+    as_list = compact_summary()
+    as_list["message"]["content"] = [{"type": "text", "text": "S"}]
+    assert _record_lines(as_list) == ["SUMMARY: S"]
+    no_content = compact_summary()
+    no_content["message"]["content"] = None
+    assert _record_lines(no_content) == []
+
+
+def test_between_turn_summary_stays_in_excerpt(tmp_path: Path) -> None:
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    t = _transcript(tmp_path, [_prompt("p1"), _say(), COMPACT_BOUNDARY, compact_summary(), _prompt("p2", "SECOND"), _write(m)])
+    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
+    assert prompt_uuid == "p2" and written == [m]
+    text = conversation_text(recent, 30_000)
+    assert 0 <= text.index("SUMMARY: This session") < text.index("USER: SECOND")
+
+
+def test_two_summaries_in_one_turn(tmp_path: Path) -> None:
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    recs = [
+        _prompt("p1"), _write(m),
+        COMPACT_BOUNDARY, compact_summary("cs1"), _say(),
+        COMPACT_BOUNDARY, compact_summary("cs2"), _say(),
+    ]
+    prompt_uuid, written, _ = scan_transcript(_transcript(tmp_path, recs), tmp_path / "projects", 30_000)
+    assert prompt_uuid == "p1" and written == [m]
+    assert current_turn(recs)[0] == "p1"
+
+
+def test_prompt_explains_summary_lines() -> None:
+    assert "SUMMARY:" in PROMPT_INSTRUCTIONS
+    # The new paragraph names the person, so the placeholder must be filled in.
+    p = build_prompt({Path("m.md"): "x"}, {}, [], "", [], name="Pat")
+    assert "{user_name}" not in p
+    assert "it is not Pat's own words" in p
+    assert "do not treat its wording as a quote from Pat" in p
+
+
+def test_main_checks_pre_compaction_write(tmp_path: Path) -> None:
+    """End to end: a write before a mid-turn compaction is checked at the next Stop."""
+    m = _indexed_memory(tmp_path)
+    t = _transcript(tmp_path, [_prompt("p1", "PRE-COMPACTION-PROMPT"), _write(m), COMPACT_BOUNDARY, compact_summary(), _say()])
+    env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp_path / "projects"), "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "s")}
+    prompts: list[str] = []
+
+    def runner(p: str, *_: object) -> str:
+        """A clean fake Haiku that records its prompts."""
+        prompts.append(p)
+        return CLEAN
+
+    hin = json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})
+    assert main(io.StringIO(hin), io.StringIO(), env, 0.0, runner, stderr=io.StringIO()) == 0
+    assert len(prompts) == 1
+    log = (tmp_path / "s" / "memory_check.log").read_text()
+    assert [line.split("\t")[3] for line in log.splitlines()] == ["start", "clean"]
+
+
+def test_rounds_survive_compaction(tmp_path: Path) -> None:
+    m = _indexed_memory(tmp_path)
+    t = _transcript(tmp_path, [_prompt("p1"), _write(m)])
+    env = {"CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp_path / "projects"), "CC_MEMORY_CHECK_STATE_DIR": str(tmp_path / "s")}
+    issue = '{"issues": [{"file": "m.md", "problem": "p"}]}'
+    hin = json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})
+    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=io.StringIO())
+    with t.open("a") as f:
+        wake = {"type": "user", "uuid": "w1", "origin": {"kind": "task-notification"}, "message": {"content": REWAKE_TEXT}}
+        for rec in (wake, COMPACT_BOUNDARY, compact_summary(), _write(m, "Edit")):
+            f.write(json.dumps(rec) + "\n")
+    err = io.StringIO()
+    main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=err)
+    assert "round 2/5" in err.getvalue()
+
+
+def test_between_turn_compaction_turn_unchanged(tmp_path: Path) -> None:
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    t = _transcript(tmp_path, [_prompt("p1"), _write(m), COMPACT_BOUNDARY, compact_summary(), _prompt("p2"), _say()])
+    assert scan_transcript(t, tmp_path / "projects", 30_000) == ("p2", [], [])
+
+
+def test_summary_with_no_earlier_prompt(tmp_path: Path) -> None:
+    m = mem_dir(tmp_path) / "m.md"
+    m.write_text("x")
+    t = _transcript(tmp_path, [compact_summary(), _write(m)])
+    prompt_uuid, written, _ = scan_transcript(t, tmp_path / "projects", 30_000)
+    assert (prompt_uuid, written) == (None, [m])
+
+
+def test_other_wake_up_shapes_not_prompts() -> None:
+    for kind in ("peer", "coordinator"):
+        assert not is_genuine_prompt({"type": "user", "origin": {"kind": kind}, "isMeta": True, "message": {"content": "x"}})
+    queued = {"type": "user", "origin": {"kind": "task-notification"}, "queueSkipAttachments": True, "message": {"content": REWAKE_TEXT}}
+    assert not is_genuine_prompt(queued)
