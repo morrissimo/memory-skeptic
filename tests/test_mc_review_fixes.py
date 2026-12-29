@@ -2,10 +2,15 @@
 
 import io
 import json
+import unicodedata
 from pathlib import Path
+
+import pytest
 
 import memory_check
 from memory_check import (
+    FINDING_FIELD_MAX,
+    INDEX_CATEGORY,
     MAX_ROUNDS,
     HAIKU_COMMAND,
     build_prompt,
@@ -61,6 +66,47 @@ def test_index_broken_link_flagged_only_when_index_written(tmp_path: Path) -> No
     assert index_findings([m]) == []  # backlog is not audited
     out = index_findings([idx])
     assert len(out) == 1 and "gone.md" in out[0]["problem"]
+
+
+def _has_control_or_format(text: str) -> bool:
+    """True if ``text`` holds any Unicode control (Cc) or format (Cf) character."""
+    return any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+
+
+def test_index_broken_link_name_is_cleaned(tmp_path: Path) -> None:
+    idx = mem_dir(tmp_path) / "MEMORY.md"
+    idx.write_text("- [Bad](a\x1b[31m\u202eb.md)\n")
+    [f] = index_findings([idx])
+    assert "a[31mb.md" in f["problem"]
+    assert not _has_control_or_format(f["problem"])
+
+
+def test_index_long_link_name_is_clipped(tmp_path: Path) -> None:
+    idx = mem_dir(tmp_path) / "MEMORY.md"
+    idx.write_text(f"- [Long]({'a' * 1_000}.md)\n")
+    [f] = index_findings([idx])
+    assert len(f["problem"]) == FINDING_FIELD_MAX
+    assert f["problem"].endswith("…")
+
+
+def test_index_file_path_is_cleaned(tmp_path: Path) -> None:
+    d = mem_dir(tmp_path)
+    m = d / "bad\x1bname\u200b.md"
+    try:
+        m.write_text("x")
+    except OSError:
+        pytest.skip("filesystem refuses control characters in file names")
+    [f] = index_findings([m])
+    assert "\x1b" not in f["file"] and "\u200b" not in f["file"]
+
+
+def test_index_findings_keep_index_category(tmp_path: Path) -> None:
+    d = mem_dir(tmp_path)
+    m = d / "m.md"
+    m.write_text("x")
+    idx = d / "MEMORY.md"
+    idx.write_text("- [Gone](gone.md)\n")
+    assert [f["category"] for f in index_findings([m, idx])] == [INDEX_CATEGORY, INDEX_CATEGORY]
 
 
 def test_prompt_lists_all_files_and_drops_index_category(tmp_path: Path) -> None:
