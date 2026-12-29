@@ -36,7 +36,7 @@ Checks run only on turns that wrote memory. Each check is one Haiku call of roug
 
 - the memory files Claude wrote in that turn, and the other memory files in the same folder
 - the full paths of those files, which include your home folder and user name
-- an excerpt of the conversation, including a one-line summary of each tool call Claude made: the tool name plus its path, command, URL or search query, up to 200 characters. A secret typed into a command can end up here.
+- an excerpt of the conversation, including a one-line summary of each tool call Claude made: the tool name plus its path, command, URL or search query, up to 200 characters. A secret typed into a command can end up here. If the session was compacted, the excerpt can include Claude Code's summary of the earlier conversation, labelled as a summary.
 - the checker's instructions, with your `CC_MEMORY_CHECK_USER_NAME` if you set one
 - after the first round, the previous findings
 
