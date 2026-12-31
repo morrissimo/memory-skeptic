@@ -1358,6 +1358,155 @@ def list_folder(folder: Path, shortcuts: Mapping[str, VersionRec] = {}) -> dict[
     return out
 
 
+# ---- decide ----
+
+FolderRole = Literal["touched", "home", "stat"]
+
+
+@dataclass(frozen=True)
+class FolderView:
+    """One covered folder as this check sees it: its role, its files on disk, its ledger.
+
+    ``ledger is None`` means first sight. ``"home"`` is the home folder when this session
+    has not touched it; ``"stat"`` is any other folder with a ledger.
+    """
+
+    folder: str
+    role: FolderRole
+    files: dict[str, DiskFile]
+    ledger: Ledger | None
+
+
+@dataclass(frozen=True)
+class DecideInput:
+    """Everything ``decide`` reads. Later tasks add fields, always with defaults."""
+
+    session: str
+    agent: str
+    now: float
+    folders: list[FolderView]
+    touched: dict[str, TouchedFolder] = field(default_factory=dict)
+    first_ts: float | None = None
+    wakes: int = 0
+    pid_exists: Callable[[int], bool] = lambda pid: False
+    writer_elsewhere: Callable[[str, str, float], bool] = lambda folder, name, mtime: False
+    file_ev_only: bool = False
+
+
+@dataclass(frozen=True)
+class OwedItem:
+    """A file version this check owes an audit, with the evidence to excerpt (if any)."""
+
+    folder: str
+    name: str
+    hash: str
+    mtime: float
+    size: int
+    excerpt: Ev | None
+
+
+@dataclass
+class Decision:
+    """What one check must do, computed by ``decide`` without side effects."""
+
+    owed: list[OwedItem] = field(default_factory=list)
+    claimed_elsewhere: list[OwedItem] = field(default_factory=list)
+    deferred: list[OwedItem] = field(default_factory=list)
+    # (folder, name, hash): only versions not yet logged as unclaimed at that hash.
+    unclaimed: list[tuple[str, str, str]] = field(default_factory=list)
+    gone: list[tuple[str, str]] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
+    baseline_new: list[tuple[str, str, VersionRec]] = field(default_factory=list)
+    # (folder, name, finding key)
+    deliverable: list[tuple[str, str, str]] = field(default_factory=list)
+    stale_findings: list[tuple[str, str, str]] = field(default_factory=list)
+
+    @property
+    def is_noop(self) -> bool:
+        """True when there is nothing to record, audit, log or deliver.
+
+        Items claimed elsewhere don't count: another check owns them. Deferred items
+        don't count either; until Task 3.4 adds deferral, ``decide`` never produces any,
+        and that task adds the rule that a deferral not yet logged at its hash does count.
+        """
+        return not (
+            self.owed or self.unclaimed or self.gone or self.unreadable
+            or self.baseline_new or self.deliverable or self.stale_findings
+        )
+
+
+def is_settled(entry: FileEntry, disk: DiskFile) -> bool:
+    """True if the ledger records the disk version as judged, baseline or exempt."""
+    if disk.hash is None:
+        return False
+    return any(rec is not None and rec.hash == disk.hash for rec in (entry.judged, entry.baseline, entry.exempt))
+
+
+def record_judged(
+    entry: FileEntry, disk: DiskFile, at: float, no_excerpt: bool, partial: bool, findings: list[StoredFinding]
+) -> None:
+    """Record ``disk`` as judged with ``findings`` (replacing the old ones); reset the fail count."""
+    if disk.hash is None:
+        raise ValueError(f"cannot record an unreadable version of {disk.name} as judged")
+    entry.judged = JudgedRec(
+        hash=disk.hash, mtime=disk.mtime, size=disk.size, at=at, no_excerpt=no_excerpt, partial=partial
+    )
+    entry.findings = list(findings)
+    entry.fails = 0
+    entry.fails_hash = None
+
+
+def decide(inp: DecideInput) -> Decision:
+    """Compute what this check owes, logs and delivers. Pure: no I/O, no clock reads.
+
+    Folders are visited in input order and files in name order, so the output is
+    deterministic.
+    """
+    d = Decision()
+    for view in inp.folders:
+        first_sight = view.ledger is None
+        entries = {} if view.ledger is None else view.ledger.files
+        for name in sorted(view.files):
+            disk = view.files[name]
+            entry = entries.get(name)
+            if disk.hash is None:
+                # Unreadable: audit work only in a touched folder. Elsewhere there is no
+                # hash to log as unclaimed, so nothing to do until it can be read.
+                if view.role == "touched":
+                    d.unreadable.append((view.folder, name))
+                continue
+            if first_sight:
+                # Accept what is there now unaudited (G11); settled from here on.
+                d.baseline_new.append((view.folder, name, VersionRec(disk.hash, disk.mtime, disk.size)))
+                continue
+            if entry is not None:
+                _findings_to_act_on(inp, view.folder, name, entry, disk.hash, d)
+            if entry is not None and is_settled(entry, disk):
+                continue
+            if view.role == "touched":
+                d.owed.append(OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=None))
+            elif entry is None or entry.unclaimed_logged != disk.hash:
+                d.unclaimed.append((view.folder, name, disk.hash))
+        for name in sorted(entries):
+            if name not in view.files:
+                d.gone.append((view.folder, name))
+    return d
+
+
+def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEntry, disk_hash: str, d: Decision) -> None:
+    """Add ``entry``'s deliverable and stale findings to ``d``.
+
+    A finding is about the version it was raised on (``f.hash``). Normally that is the
+    judged version, but a hook finding about a version that could not be audited (Task
+    4.2) has no judged record, so the test is the finding's own hash against the disk.
+    """
+    for f in entry.findings:
+        if f.hash != disk_hash:
+            d.stale_findings.append((folder, name, f.key))
+        elif f.delivery == "pending" and (f.owner_session, f.owner_agent) == (inp.session, inp.agent):
+            d.deliverable.append((folder, name, f.key))
+
+
 def main(
     stdin: TextIO,
     stdout: TextIO,
