@@ -1421,6 +1421,9 @@ class DecideInput:
     pid_exists: Callable[[int], bool] = lambda pid: False
     writer_elsewhere: Callable[[str, str, float], bool] = lambda folder, name, mtime: False
     file_ev_only: bool = False
+    # This check's process id. A live claim by any other pid sends an owed file to
+    # ``claimed_elsewhere``; None treats every live claim as another process's.
+    pid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1536,7 +1539,16 @@ def decide(inp: DecideInput) -> Decision:
             if entry is not None and is_settled(entry, disk):
                 continue
             if view.role == "touched":
-                d.owed.append(OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=None))
+                item = OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=None)
+                claim = entry.claim if entry is not None else None
+                if (
+                    claim is not None and claim.hash == disk.hash and claim.pid != inp.pid
+                    and claim_live(claim, inp.now, inp.pid_exists)
+                ):
+                    # Another check is auditing this very version; poll it (step 5).
+                    d.claimed_elsewhere.append(item)
+                else:
+                    d.owed.append(item)
             elif entry is None or entry.unclaimed_logged != disk.hash:
                 d.unclaimed.append((view.folder, name, disk.hash))
         for name in sorted(entries):
@@ -1691,6 +1703,91 @@ def update_session[T](
         result = fn(rec)
         save_state(path, rec.to_json())
         return result
+
+
+# ---- claims ----
+
+# ε: tolerance when comparing wall-clock times (claim expiry, record timestamps vs mtimes).
+EPSILON = 2.0
+
+
+@dataclass(frozen=True)
+class Holder:
+    """The process that places claims: its pid, (session, agent), and claim expiry.
+
+    ``expires`` is the wall time at ``main()`` entry plus ``hook_timeout(env)``: past it,
+    Claude Code has killed the hook, so its claims are dead even if the pid was reused.
+    """
+
+    pid: int
+    session: str
+    agent: str
+    expires: float
+
+
+def claim_live(c: Claim, now: float, pid_exists: Callable[[int], bool]) -> bool:
+    """A claim is live while its holder's pid exists and ``now`` is before expiry + ε."""
+    return pid_exists(c.pid) and now < c.expires + EPSILON
+
+
+def place_claim(
+    entry: FileEntry,
+    h: str,
+    holder: Holder,
+    now: float,
+    pid_exists: Callable[[int], bool],
+    nonce: Callable[[], str] = lambda: secrets.token_hex(8),
+) -> Claim | None:
+    """Claim version ``h`` of a file for ``holder``, with a fresh nonce; pure mutation.
+
+    Returns None, changing nothing, when a live claim by another pid already covers
+    ``h``. Otherwise the new claim replaces whatever was there (a claim on another hash,
+    a dead claim, or this process's own earlier claim) and is returned.
+
+    A re-claim by the same process keeps the old ``expires`` (spec §3 State), so
+    re-claiming never extends a claim's life. "Same process" is the same pid on a claim
+    that is still within its expiry: a same-pid claim past it belongs to an earlier
+    process whose pid was reused, and inheriting its expiry would make the new claim
+    dead on arrival.
+    """
+    old = entry.claim
+    if old is not None and old.pid != holder.pid and old.hash == h and claim_live(old, now, pid_exists):
+        return None
+    expires = holder.expires
+    if old is not None and old.pid == holder.pid and now < old.expires + EPSILON:
+        expires = old.expires
+    entry.claim = Claim(h, nonce(), holder.pid, holder.session, holder.agent, expires)
+    return entry.claim
+
+
+def release_claim(entry: FileEntry, nonce: str) -> None:
+    """Clear the entry's claim only if it is still the one with ``nonce``."""
+    if entry.claim is not None and entry.claim.nonce == nonce:
+        entry.claim = None
+
+
+def commit_judged(
+    entry: FileEntry,
+    nonce: str,
+    disk: DiskFile,
+    at: float,
+    no_excerpt: bool,
+    partial: bool,
+    findings: list[StoredFinding],
+) -> bool:
+    """Record a verdict, only if this check still holds the claim on the version it judged.
+
+    ``disk`` is the version whose bytes were sent to Haiku. Returns False, changing
+    nothing, unless ``entry.claim`` has ``nonce`` and covers ``disk.hash``; the caller
+    then discards the result and logs ``superseded:<hash8>`` (spec §3 step 4). On True
+    the verdict is recorded with ``record_judged`` and the claim released.
+    """
+    c = entry.claim
+    if c is None or c.nonce != nonce or c.hash != disk.hash:
+        return False
+    record_judged(entry, disk, at, no_excerpt, partial, findings)
+    entry.claim = None
+    return True
 
 
 def main(
