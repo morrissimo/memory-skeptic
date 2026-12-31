@@ -199,6 +199,14 @@ def test_list_folder_direct_md_only(tmp_path):
     assert set(list_folder(tmp_path)) == {"a.md"}
 
 
+def test_list_folder_looping_symlink_is_unreadable_and_others_listed(tmp_path):  # review S1
+    (tmp_path / "a.md").write_text("x")
+    (tmp_path / "loop.md").symlink_to(tmp_path / "loop.md")
+    files = list_folder(tmp_path)
+    assert set(files) == {"a.md", "loop.md"}
+    assert files["loop.md"].hash is None and files["a.md"].hash is not None
+
+
 def test_list_folder_missing_folder_is_empty(tmp_path):
     assert list_folder(tmp_path / "nope") == {}
 

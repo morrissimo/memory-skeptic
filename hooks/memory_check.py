@@ -1344,7 +1344,9 @@ def list_folder(folder: Path, shortcuts: Mapping[str, VersionRec] = {}) -> dict[
     """Every ``*.md`` regular file directly in ``folder`` (symlinks followed), by name.
 
     A missing folder has no files. Any other error listing it propagates, so that an
-    unreadable folder is never mistaken for one whose files were all deleted.
+    unreadable folder is never mistaken for one whose files were all deleted. An entry
+    that can't be inspected (a looping symlink: ELOOP) is listed as unreadable rather
+    than hiding every other file in the folder.
     """
     try:
         entries = list(os.scandir(folder))
@@ -1352,9 +1354,16 @@ def list_folder(folder: Path, shortcuts: Mapping[str, VersionRec] = {}) -> dict[
         return {}
     out: dict[str, DiskFile] = {}
     for entry in sorted(entries, key=lambda e: e.name):
-        if not entry.name.endswith(".md") or not entry.is_file():
+        if not entry.name.endswith(".md"):
             continue
-        out[entry.name] = file_version(Path(entry.path), shortcuts.get(entry.name))
+        try:
+            # DirEntry.is_file() swallows only FileNotFoundError (a dangling link).
+            is_file = entry.is_file()
+        except OSError:
+            out[entry.name] = DiskFile(entry.name, None, 0.0, 0)
+            continue
+        if is_file:
+            out[entry.name] = file_version(Path(entry.path), shortcuts.get(entry.name))
     return out
 
 
