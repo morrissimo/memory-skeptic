@@ -1,6 +1,15 @@
-"""Shared builders for the ledger-engine tests (extended by later tasks)."""
+"""Shared builders and fixtures for the ledger-engine tests (extended by later tasks).
 
+Fixtures defined here (``rt``, ``fake_rt``) are imported by the test modules that use them.
+"""
+
+import os
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from memory_check import (
     DecideInput,
@@ -11,11 +20,92 @@ from memory_check import (
     FolderView,
     JudgedRec,
     Ledger,
+    Runtime,
     StoredFinding,
     VersionRec,
 )
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on the CI platforms
+    fcntl = None  # type: ignore[assignment]
+
 FOLDER = "/m"
+FAKE_START = 1_800_000_000.0
+
+
+class FakeClock:
+    """A shared fake clock: ``wall`` and ``mono`` advance only through ``sleep``.
+
+    It also stands in for the process table: ``pid_exists`` reports every pid alive
+    except those in ``dead`` (the scheduler's ``kill`` adds to it).
+    """
+
+    def __init__(self, start: float = FAKE_START) -> None:
+        """Start the clock at ``start`` wall seconds; ``mono`` starts at 0."""
+        self._lock = threading.Lock()
+        self.start = start
+        self.elapsed = 0.0
+        self.slept = 0.0
+        self.dead: set[int] = set()
+
+    def wall(self) -> float:
+        """Fake wall-clock time."""
+        return self.start + self.elapsed
+
+    def mono(self) -> float:
+        """Fake monotonic time."""
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        """Advance the clock by ``seconds`` without waiting, and record it in ``slept``."""
+        with self._lock:
+            self.elapsed += seconds
+            self.slept += seconds
+
+    def pid_exists(self, pid: int) -> bool:
+        """True unless ``pid`` was marked dead."""
+        return pid not in self.dead
+
+
+@dataclass
+class FakeRuntime(Runtime):
+    """A Runtime driven by a FakeClock; exposes the clock's ``slept`` total."""
+
+    clock: FakeClock = field(default_factory=FakeClock)
+
+    def __post_init__(self) -> None:
+        """Route every clock and process-table call through ``clock``."""
+        self.wall = self.clock.wall
+        self.mono = self.clock.mono
+        self.sleep = self.clock.sleep
+        self.pid_exists = self.clock.pid_exists
+
+    @property
+    def slept(self) -> float:
+        """Seconds slept on the fake clock so far."""
+        return self.clock.slept
+
+
+@pytest.fixture
+def rt() -> Runtime:
+    """A real Runtime: system clocks, real sleep, this process's pid."""
+    return Runtime()
+
+
+@pytest.fixture
+def fake_rt() -> FakeRuntime:
+    """A Runtime on a fresh FakeClock, so lock waits take no real time."""
+    return FakeRuntime(pid=4242)
+
+
+def hold_flock(path: Path) -> int:
+    """Take an exclusive flock on ``path`` through a new fd and return it (caller closes it)."""
+    assert fcntl is not None, "flock tests need fcntl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
 
 
 def boom(*args: object, **kwargs: object) -> None:
