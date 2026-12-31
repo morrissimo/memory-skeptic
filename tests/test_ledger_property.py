@@ -1,0 +1,149 @@
+"""Ledger engine, Task 1.3: property test over random event sequences (§8 case 24).
+
+Seeds are ``range(MC_PROPERTY_SEEDS)`` (default 200); a failure names its seed and events.
+"""
+
+import hashlib
+import os
+import random
+
+import pytest
+
+from ledger_sim import (
+    EVENT_KINDS,
+    DecideDriver,
+    KeepJudgedOnStaleDriver,
+    NeverJudgeDriver,
+    World,
+    check_decision,
+    check_invariants,
+    do_stop,
+    drop_stale,
+    has_finding,
+    killed_before_delivery,
+    run_seed,
+)
+from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding
+
+SEEDS = range(int(os.environ.get("MC_PROPERTY_SEEDS", "200")))
+PR1_KINDS = ["write_tool", "write_unseen", "revert", "delete", "stop"]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_decide_driver_keeps_invariants(seed, tmp_path):
+    violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR1_KINDS)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+def test_oracle_catches_a_skipped_version(tmp_path):
+    # A driver that never judges must be caught: proves the oracle is not vacuous.
+    assert run_seed(0, NeverJudgeDriver(tmp_path), kinds=["write_tool", "stop"])
+
+
+def _revert_after_stale_drop(tmp_path, driver_cls):
+    """Review S3, step by step: s0 judges h1 with a finding and dies before delivering it;
+    an unseen write makes h2; s2 (p0 is a stat folder for it) drops the finding as stale;
+    the file reverts to h1; every session stops. Returns the violations."""
+    world = World.create(tmp_path / "w", driver_cls(tmp_path))
+    folder = world.home("s0")
+    data = next(d for d in (f"probe {n}\n".encode() for n in range(10_000))
+                if has_finding(hashlib.sha256(d).hexdigest()) and killed_before_delivery(hashlib.sha256(d).hexdigest()))
+    steps = [lambda: world.write(folder, "a.md", "s0", "main", "tool", data=data), lambda: do_stop(world, "s0"),
+             lambda: world.write(folder, "a.md", None, None, "unseen"), lambda: do_stop(world, "s2"),
+             lambda: world.write(folder, "a.md", None, None, "unseen", data=data)]
+    steps += [lambda s=s: do_stop(world, s) for s in world.session_ids]
+    for step in steps:
+        world.now += 1
+        step()
+    assert world.computed and world.computed[0].key not in world.delivered  # the h1 finding was never shown
+    return world.violations + check_invariants(world, world.state_dir, world.log_lines, world.delivered)
+
+
+def test_revert_after_stale_drop_is_reaudited(tmp_path):  # review S3
+    assert _revert_after_stale_drop(tmp_path, DecideDriver) == []
+
+
+def test_oracle_catches_a_finding_lost_on_revert(tmp_path):  # review S3
+    # Keeping `judged` when an undelivered finding is dropped as stale loses the finding.
+    found = _revert_after_stale_drop(tmp_path, KeepJudgedOnStaleDriver)
+    assert found and all(v.startswith("I2") for v in found)
+
+
+def test_pr1_event_kinds_registered():
+    assert set(PR1_KINDS) <= set(EVENT_KINDS)
+
+
+def test_oracle_catches_a_double_judgment(tmp_path):
+    world = World.create(tmp_path / "w", DecideDriver(tmp_path))
+    folder = world.home(world.session_ids[0])
+    world.note_judged(world.session_ids[0], "main", folder, "a.md", "h1", no_excerpt=False)
+    world.note_judged(world.session_ids[0], "main", folder, "a.md", "h1", no_excerpt=False)
+    assert any(v.startswith("I3") for v in check_invariants(world, world.state_dir, [], []))
+
+
+def test_oracle_allows_rejudge_after_revert(tmp_path):
+    world = World.create(tmp_path / "w", DecideDriver(tmp_path))
+    s0, folder = world.session_ids[0], world.home(world.session_ids[0])
+    a = world.write(folder, "a.md", s0, "main", "tool")
+    world.note_judged(s0, "main", folder, "a.md", a.hash, no_excerpt=True)
+    world.now += 1
+    world.write(folder, "a.md", s0, "main", "tool")
+    world.now += 1
+    world.write(folder, "a.md", s0, "main", "tool", data=world.contents[a.hash])
+    world.now += 1
+    world.note_judged(s0, "main", folder, "a.md", a.hash, no_excerpt=True)
+    assert not [v for v in check_invariants(world, world.state_dir, [], [], enabled=["I3"])]
+
+
+def test_oracle_catches_a_judgment_in_an_untouched_folder(tmp_path):
+    world = World.create(tmp_path / "w", DecideDriver(tmp_path))
+    s0 = world.session_ids[0]
+    other = next(f for f in world.folders() if f != world.home(s0))
+    world.note_judged(s0, "main", other, "a.md", "h1", no_excerpt=True)
+    assert any(v.startswith("G7") for v in check_invariants(world, world.state_dir, [], []))
+
+
+def _finding(key, h, owner="s0"):
+    return StoredFinding(key=key, hash=h, source="haiku", body={}, delivery="pending",
+                         owner_session=owner, owner_agent="main", raised_at=1.0)
+
+
+def test_decision_check_catches_wrong_deliverable_and_stale(tmp_path):
+    world = World.create(tmp_path / "w", DecideDriver(tmp_path))
+    s0, folder = world.session_ids[0], world.home(world.session_ids[0])
+    a = world.write(folder, "a.md", s0, "main", "tool")
+    led = Ledger(folder, {"a.md": FileEntry(findings=[_finding("mine", a.hash), _finding("other", a.hash, "s1"),
+                                                      _finding("old", "h0")])})
+    views = [FolderView(folder, "touched", {}, led)]
+    right = Decision(deliverable=[(folder, "a.md", "mine")], stale_findings=[(folder, "a.md", "old")])
+    assert check_decision(world, s0, "main", views, right) == []
+    wrong = Decision(deliverable=[(folder, "a.md", "mine"), (folder, "a.md", "other")])
+    assert [v[:16] for v in check_decision(world, s0, "main", views, wrong)] == ["D deliverable fo", "D stale_findings"]
+
+
+@pytest.mark.parametrize("delivery,cleared", [("pending", True), ("unresolved", True), ("issued", False)])
+def test_drop_stale_clears_judged_only_for_undelivered(delivery, cleared):
+    f = _finding("k", "h1")
+    f.delivery = delivery
+    e = FileEntry(judged=JudgedRec("h1", 1.0, 1, 1.0, False, False), findings=[f])
+    drop_stale(e, "k")
+    assert e.findings == [] and (e.judged is None) == cleared
+
+
+def test_same_seed_same_run(tmp_path):
+    a, b = DecideDriver(tmp_path / "a"), DecideDriver(tmp_path / "b")
+    assert run_seed(3, a, PR1_KINDS) == run_seed(3, b, PR1_KINDS) == []
+    ledgers = [sorted(p.read_text() for p in (d.root / "3" / "state").glob("ledger-*.json")) for d in (a, b)]
+    assert ledgers[0] and [s.replace(str((a.root / "3").resolve()), "") for s in ledgers[0]] == \
+        [s.replace(str((b.root / "3").resolve()), "") for s in ledgers[1]]
+
+
+def test_revert_restores_exact_bytes(tmp_path):
+    world = World.create(tmp_path / "w", DecideDriver(tmp_path))
+    rng = random.Random(1)
+    for _ in range(10):
+        EVENT_KINDS["write_tool"](world, rng)
+    for _ in range(10):
+        EVENT_KINDS["revert"](world, rng)
+    for (folder, name), h in world.current.items():
+        assert h is None or world.contents[h] == (tmp_path / "w" / folder / name).read_bytes()
