@@ -1480,6 +1480,8 @@ class Decision:
     owed: list[OwedItem] = field(default_factory=list)
     claimed_elsewhere: list[OwedItem] = field(default_factory=list)
     deferred: list[OwedItem] = field(default_factory=list)
+    # The deferred items not yet logged as deferred at their hash (``deferred_logged``).
+    deferred_new: list[OwedItem] = field(default_factory=list)
     # (folder, name, hash): only versions not yet logged as unclaimed at that hash.
     unclaimed: list[tuple[str, str, str]] = field(default_factory=list)
     gone: list[tuple[str, str]] = field(default_factory=list)
@@ -1499,12 +1501,11 @@ class Decision:
         is a file under another process's claim must still poll that claim and take the
         file over when the holder dies or its claim expires (spec §3 step 5, §8 case 5).
 
-        Deferred items don't count either. Until Task 3.4 adds deferral, ``decide``
-        never produces any; that task adds the rule that a deferral not yet logged at
-        its hash does count.
+        Deferred items count only until they are logged at their hash
+        (``deferred_new``): a deferral is re-evaluated at every Stop, silently.
         """
         return not (
-            self.owed or self.unclaimed or self.gone or self.unreadable
+            self.owed or self.unclaimed or self.gone or self.unreadable or self.deferred_new
             or self.baseline_new or self.deliverable or self.stale_findings
         )
 
@@ -1658,6 +1659,12 @@ def decide(inp: DecideInput) -> Decision:
                 ):
                     # Another check is auditing this very version; poll it (step 5).
                     d.claimed_elsewhere.append(item)
+                elif not file_ev and inp.writer_elsewhere(view.folder, name, disk.mtime):
+                    # No file-level evidence here, but a live session wrote it: leave it
+                    # to that session, which has the conversation (§3 "Deferral (F)").
+                    d.deferred.append(item)
+                    if entry is None or entry.deferred_logged != disk.hash:
+                        d.deferred_new.append(item)
                 else:
                     d.owed.append(item)
             elif entry is None or entry.unclaimed_logged != disk.hash:
@@ -2391,6 +2398,63 @@ def merge_touched(into: dict[str, TouchedFolder], new: dict[str, TouchedFolder])
                     lst.append(e)
                     added = True
     return added
+
+
+# ---- deferral ----
+
+# A session counts as live while its transcript was modified within this many seconds.
+DEFER_LIVE_SECONDS = 600.0
+
+
+def _deferral_candidates(project_dir: Path, own_transcript: Path) -> list[Path]:
+    """Other sessions' transcripts in a project folder, and their subagents' (decision H).
+
+    Every ``*.jsonl`` directly in ``project_dir`` except ``own_transcript``, plus
+    ``<session>/subagents/agent-*.jsonl`` for every other session. This session's own
+    subagents are left out: their evidence is already in its touched set.
+    """
+    out: list[Path] = []
+    try:
+        out = sorted(p for p in project_dir.glob("*.jsonl") if p.name != own_transcript.name)
+        subs = sorted(project_dir.glob("*/subagents/agent-*.jsonl"))
+    except OSError:
+        return out
+    out += [p for p in subs if p.parent.parent.name != own_transcript.stem]
+    return out
+
+
+def writer_elsewhere(
+    folder: Path,
+    name: str,
+    mtime: float,
+    own_transcript: Path,
+    mf: MemoryFolders,
+    env: Mapping[str, str],
+    now: float,
+) -> bool:
+    """True if a live session other than this one holds file-level evidence for ``folder/name``.
+
+    Spec §3 "Deferral (F)". The folder named by ``CC_MEMORY_CHECK_MEMORY_DIR`` has no
+    project folder, so nothing there is deferred. Otherwise each candidate transcript
+    (``_deferral_candidates``) modified within ``DEFER_LIVE_SECONDS`` is read backwards,
+    stopping at the first record older than ``mtime − ε``. A transcript that can't be
+    read is skipped.
+    """
+    if mf.extra is not None and folder == mf.extra:
+        return False
+    want = Hit(str(folder), name)
+    for cand in _deferral_candidates(folder.parent, own_transcript):
+        try:
+            if not cand.is_file() or cand.stat().st_mtime < now - DEFER_LIVE_SECONDS:
+                continue
+        except OSError:
+            continue
+        for rec in iter_records_reversed(cand):
+            if record_ts(rec, now) < mtime - EPSILON:
+                break
+            if want in record_hits(rec, mf, env):
+                return True
+    return False
 
 
 def main(
