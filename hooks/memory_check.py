@@ -11,6 +11,8 @@ Haiku reports issues, the hook blocks the stop so Claude explains the
 findings and adjusts the memory. Everything else is silent.
 """
 
+import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -23,10 +25,11 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, TextIO
+from typing import Any, Literal, Self, TextIO
 
 try:  # POSIX only; without it, overlapping checks simply aren't serialised.
     import fcntl
@@ -936,6 +939,423 @@ def install_terminate_handler() -> None:
         signal.signal(signal.SIGTERM, _on_terminate)
     except (ValueError, OSError, AttributeError):  # not the main thread, or no SIGTERM
         pass
+
+
+# ==== Ledger engine ====
+# The v0.4.0 audit model: what needs auditing is computed from the disk at every Stop,
+# each file version is audited once, and findings are stored until delivered. Built up
+# over several PRs; nothing in this section is called from main() yet.
+
+# ---- state ----
+
+LEDGER_SCHEMA = 1
+
+
+class CorruptState(ValueError):
+    """A state file exists but is not valid JSON or does not have the expected shape."""
+
+
+_MISSING: Any = object()
+
+# What _field accepts for each kind name. "float" takes an int too (JSON may write 5 for
+# 5.0); bool is excluded everywhere because it is a subclass of int.
+_KINDS: dict[str, tuple[type, ...]] = {"str": (str,), "int": (int,), "float": (int, float), "bool": (bool,)}
+
+
+def _need_dict(d: Any, what: str) -> dict:
+    """Return ``d`` if it is a dict, else raise CorruptState naming ``what``."""
+    if not isinstance(d, dict):
+        raise CorruptState(f"{what}: expected an object, got {type(d).__name__}")
+    return d
+
+
+def _json_value(value: Any, kind: str | tuple[str, ...], where: str) -> Any:
+    """Validate one JSON value.
+
+    ``kind`` is a name from ``_KINDS``, optionally suffixed with ``?`` to allow None, or a
+    tuple of allowed string literals. Floats come back as ``float``.
+    """
+    if isinstance(kind, tuple):
+        if value not in kind:
+            raise CorruptState(f"{where}: {value!r} is not one of {kind}")
+        return value
+    if kind.endswith("?"):
+        if value is None:
+            return None
+        kind = kind[:-1]
+    types = _KINDS[kind]
+    if not isinstance(value, types) or (kind != "bool" and isinstance(value, bool)):
+        raise CorruptState(f"{where}: expected {kind}, got {type(value).__name__}")
+    return float(value) if kind == "float" else value
+
+
+def _field(d: dict, key: str, kind: str | tuple[str, ...], default: Any = _MISSING) -> Any:
+    """Read and validate ``d[key]``; a missing key takes ``default`` or raises CorruptState."""
+    if key not in d:
+        if default is _MISSING:
+            raise CorruptState(f"missing field {key!r}")
+        return default
+    return _json_value(d[key], kind, key)
+
+
+def _list_of(d: dict, key: str, cls: Any) -> list:
+    """Read ``d[key]`` as a list of ``cls`` objects (missing → empty list)."""
+    raw = d.get(key, [])
+    if not isinstance(raw, list):
+        raise CorruptState(f"{key}: expected a list")
+    return [cls.from_json(x) for x in raw]
+
+
+def _optional(d: dict, key: str, cls: Any) -> Any:
+    """Read ``d[key]`` as a ``cls`` object, or None when missing or null."""
+    raw = d.get(key)
+    return None if raw is None else cls.from_json(raw)
+
+
+class _Json:
+    """Mixin: ``to_json`` as a plain dict of the dataclass's fields, nested ones included."""
+
+    def to_json(self) -> dict:
+        """Return this record as JSON-ready plain data."""
+        return dataclasses.asdict(self)  # type: ignore[call-overload]
+
+
+@dataclass(frozen=True)
+class Ev(_Json):
+    """One evidence record: a transcript (main or subagent) touched a memory path at ``ts``."""
+
+    transcript: str
+    ts: float
+    agent: str = "main"
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(_field(d, "transcript", "str"), _field(d, "ts", "float"), _field(d, "agent", "str", "main"))
+
+
+@dataclass
+class VersionRec(_Json):
+    """A file version: content hash plus the mtime and size it had on disk."""
+
+    hash: str
+    mtime: float
+    size: int
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(_field(d, "hash", "str"), _field(d, "mtime", "float"), _field(d, "size", "int"))
+
+
+@dataclass
+class JudgedRec(VersionRec):
+    """The version Haiku last judged. ``at`` is the wall time its bytes were read."""
+
+    at: float
+    no_excerpt: bool
+    partial: bool
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(
+            _field(d, "hash", "str"), _field(d, "mtime", "float"), _field(d, "size", "int"),
+            _field(d, "at", "float"), _field(d, "no_excerpt", "bool"), _field(d, "partial", "bool"),
+        )
+
+
+@dataclass
+class ExemptRec(VersionRec):
+    """A subagent-written version exempted by CC_MEMORY_CHECK_SUBAGENTS=0."""
+
+    agent: str
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(_field(d, "hash", "str"), _field(d, "mtime", "float"), _field(d, "size", "int"),
+                   _field(d, "agent", "str"))
+
+
+FindingSource = Literal["haiku", "index", "hook"]
+Delivery = Literal["pending", "issued", "unresolved"]
+
+
+@dataclass
+class StoredFinding(_Json):
+    """A finding stored in a ledger until delivered. ``body`` holds the finding's fields."""
+
+    key: str
+    hash: str
+    source: FindingSource
+    body: dict[str, str]
+    delivery: Delivery
+    owner_session: str
+    owner_agent: str
+    raised_at: float
+    id: str | None = None
+    issued_at: float | None = None
+    via_subagent: str | None = None
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        body = _need_dict(d.get("body"), "body")
+        for k, v in body.items():
+            _json_value(v, "str", f"body.{k}")
+        return cls(
+            key=_field(d, "key", "str"),
+            hash=_field(d, "hash", "str"),
+            source=_field(d, "source", ("haiku", "index", "hook")),
+            body=dict(body),
+            delivery=_field(d, "delivery", ("pending", "issued", "unresolved")),
+            owner_session=_field(d, "owner_session", "str"),
+            owner_agent=_field(d, "owner_agent", "str"),
+            raised_at=_field(d, "raised_at", "float"),
+            id=_field(d, "id", "str?", None),
+            issued_at=_field(d, "issued_at", "float?", None),
+            via_subagent=_field(d, "via_subagent", "str?", None),
+        )
+
+
+@dataclass
+class Claim(_Json):
+    """A check's claim on one file version; ``nonce`` guards the commit."""
+
+    hash: str
+    nonce: str
+    pid: int
+    session: str
+    agent: str
+    expires: float
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(
+            _field(d, "hash", "str"), _field(d, "nonce", "str"), _field(d, "pid", "int"),
+            _field(d, "session", "str"), _field(d, "agent", "str"), _field(d, "expires", "float"),
+        )
+
+
+@dataclass
+class FileEntry(_Json):
+    """Everything a folder ledger records about one memory file."""
+
+    baseline: VersionRec | None = None
+    exempt: ExemptRec | None = None
+    judged: JudgedRec | None = None
+    findings: list[StoredFinding] = field(default_factory=list)
+    claim: Claim | None = None
+    evidence: list[Ev] = field(default_factory=list)
+    fails: int = 0
+    fails_hash: str | None = None
+    unclaimed_logged: str | None = None
+    deferred_logged: str | None = None
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        return cls(
+            baseline=_optional(d, "baseline", VersionRec),
+            exempt=_optional(d, "exempt", ExemptRec),
+            judged=_optional(d, "judged", JudgedRec),
+            findings=_list_of(d, "findings", StoredFinding),
+            claim=_optional(d, "claim", Claim),
+            evidence=_list_of(d, "evidence", Ev),
+            fails=_field(d, "fails", "int", 0),
+            fails_hash=_field(d, "fails_hash", "str?", None),
+            unclaimed_logged=_field(d, "unclaimed_logged", "str?", None),
+            deferred_logged=_field(d, "deferred_logged", "str?", None),
+        )
+
+
+@dataclass
+class Ledger(_Json):
+    """The ledger of one memory folder, keyed by its resolved path; ``files`` by file name."""
+
+    folder: str
+    files: dict[str, FileEntry]
+    schema: int = LEDGER_SCHEMA
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape or another schema."""
+        d = _need_dict(d, cls.__name__)
+        schema = _field(d, "schema", "int")
+        if schema != LEDGER_SCHEMA:
+            raise CorruptState(f"ledger schema {schema}, expected {LEDGER_SCHEMA}")
+        files = _need_dict(d.get("files"), "files")
+        return cls(
+            folder=_field(d, "folder", "str"),
+            files={_json_value(k, "str", "files"): FileEntry.from_json(v) for k, v in files.items()},
+            schema=schema,
+        )
+
+
+@dataclass
+class TouchedFolder(_Json):
+    """One folder's evidence in a session record: folder-level, and file-level by file name."""
+
+    folder_ev: list[Ev] = field(default_factory=list)
+    file_ev: dict[str, list[Ev]] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        file_ev = _need_dict(d.get("file_ev", {}), "file_ev")
+        return cls(
+            folder_ev=_list_of(d, "folder_ev", Ev),
+            file_ev={_json_value(k, "str", "file_ev"): _list_of(file_ev, k, Ev) for k in file_ev},
+        )
+
+
+@dataclass
+class SessionRec(_Json):
+    """Per-(session, agent) state: wake count, transcript scan position, touched folders."""
+
+    session: str
+    agent: str
+    wakes: int = 0
+    offset: int = 0
+    anchor: str | None = None
+    first_ts: float | None = None
+    touched: dict[str, TouchedFolder] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, d: dict) -> Self:
+        """Build from JSON data; raise CorruptState on a wrong shape."""
+        d = _need_dict(d, cls.__name__)
+        touched = _need_dict(d.get("touched", {}), "touched")
+        return cls(
+            session=_field(d, "session", "str"),
+            agent=_field(d, "agent", "str"),
+            wakes=_field(d, "wakes", "int", 0),
+            offset=_field(d, "offset", "int", 0),
+            anchor=_field(d, "anchor", "str?", None),
+            first_ts=_field(d, "first_ts", "float?", None),
+            touched={_json_value(k, "str", "touched"): TouchedFolder.from_json(v) for k, v in touched.items()},
+        )
+
+
+@dataclass(frozen=True)
+class DiskFile:
+    """A memory file as found on disk. ``hash is None`` means it could not be read."""
+
+    name: str
+    hash: str | None
+    mtime: float
+    size: int
+
+
+def load_state(path: Path) -> dict | None:
+    """Read a state file. None if missing; CorruptState on bad JSON or a non-object.
+
+    Other OSErrors (e.g. permission denied) propagate: they are not corruption.
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError are both ValueErrors
+        raise CorruptState(f"{path.name}: {e}") from e
+    if not isinstance(data, dict):
+        raise CorruptState(f"{path.name}: top level is {type(data).__name__}, not an object")
+    return data
+
+
+def save_state(path: Path, data: dict) -> None:
+    """Write a state file atomically and owner-only (temp file in the same folder, then replace)."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def quarantine(path: Path, wall: float) -> Path:
+    """Move a corrupt state file aside as ``<name>.corrupt-<int(wall)>``; return the new path."""
+    target = path.with_name(f"{path.name}.corrupt-{int(wall)}")
+    os.replace(path, target)
+    return target
+
+
+def ledger_path(state_dir: Path, folder: Path) -> Path:
+    """The ledger file of a memory folder, keyed by its resolved path (symlinks followed)."""
+    key = hashlib.sha256(str(folder.resolve()).encode("utf-8")).hexdigest()[:16]
+    return state_dir / f"ledger-{key}.json"
+
+
+def session_path(state_dir: Path, session_id: str, agent_id: str | None) -> Path:
+    """The session record of a session (main) or one of its subagents."""
+    return state_dir / f"session-{_safe(session_id)}-{_safe(agent_id or 'main')}.json"
+
+
+def lock_for(state_file: Path) -> Path:
+    """The lock file guarding a state file."""
+    return state_file.with_suffix(".lock")
+
+
+def hash8(h: str) -> str:
+    """The first 8 hex digits of a hash, as used in log lines."""
+    return h[:8]
+
+
+def file_version(path: Path, shortcut: VersionRec | None = None) -> DiskFile:
+    """Hash a file's bytes (sha256).
+
+    With ``shortcut``, reuse its hash without reading when the file's mtime and size both
+    still equal it (the stat pass). Any OSError gives ``hash=None`` (unreadable).
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return DiskFile(path.name, None, 0.0, 0)
+    if shortcut is not None and st.st_mtime == shortcut.mtime and st.st_size == shortcut.size:
+        return DiskFile(path.name, shortcut.hash, st.st_mtime, st.st_size)
+    try:
+        with open(path, "rb") as f:
+            # mtime and size from the open file, taken before reading: a write racing the
+            # read leaves an older mtime beside a newer hash, so the next stat re-hashes.
+            st = os.fstat(f.fileno())
+            data = f.read()
+    except OSError:
+        return DiskFile(path.name, None, st.st_mtime, st.st_size)
+    return DiskFile(path.name, hashlib.sha256(data).hexdigest(), st.st_mtime, st.st_size)
+
+
+def list_folder(folder: Path, shortcuts: Mapping[str, VersionRec] = {}) -> dict[str, DiskFile]:
+    """Every ``*.md`` regular file directly in ``folder`` (symlinks followed), by name.
+
+    A missing folder has no files. Any other error listing it propagates, so that an
+    unreadable folder is never mistaken for one whose files were all deleted.
+    """
+    try:
+        entries = list(os.scandir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    out: dict[str, DiskFile] = {}
+    for entry in sorted(entries, key=lambda e: e.name):
+        if not entry.name.endswith(".md") or not entry.is_file():
+            continue
+        out[entry.name] = file_version(Path(entry.path), shortcuts.get(entry.name))
+    return out
 
 
 def main(
