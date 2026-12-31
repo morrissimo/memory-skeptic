@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from memory_check import Ledger, _pid_exists, claim_live, ledger_path, load_state
+from memory_check import FileEntry, Ledger, _pid_exists, claim_live, ledger_path, load_state
 from proc_harness import HookProc
 
 
@@ -36,7 +36,7 @@ def args(tmp_path: Path, mem: Path, **extra: object) -> dict:
     return {"state_dir": str(tmp_path / "state"), "folder": str(mem), "name": "a.md", **extra}
 
 
-def entry(tmp_path: Path, mem: Path):
+def entry(tmp_path: Path, mem: Path) -> FileEntry:
     """a.md's ledger entry as saved."""
     return Ledger.from_json(load_state(ledger_path(tmp_path / "state", mem))).files["a.md"]
 
@@ -82,8 +82,8 @@ def test_unwatched_checkpoints_do_not_block(tmp_path, env, mem):
 
 def test_wait_at_passes_earlier_checkpoints(tmp_path, env, mem):
     with HookProc("ledger_drivers:claim_commit", args(tmp_path, mem), tmp_path, env) as p:
-        p.wait_at("after_runner")  # "claimed" and "before_runner" are let through
-        assert p.passed == ["claimed", "before_runner"]
+        p.wait_at("after_runner")  # the earlier checkpoints are let through
+        assert p.passed == ["hashed", "claimed", "before_runner"]
         (mem / "a.md").write_text("v2")  # too late: the bytes were read
         r = p.result()
     assert json.loads(r.stdout) == "committed"
@@ -142,3 +142,18 @@ def test_hook_main_runs_with_input_on_stdin(tmp_path, env):
         r = p.result()
     assert r.returncode == 0, r.stderr
     assert "no transcript" in (tmp_path / "state" / "memory_check.log").read_text()
+
+
+def test_close_kills_the_targets_children(tmp_path, env):  # review of PR 2, N9 (for Task 4.4)
+    pid_file = tmp_path / "child.pid"
+    with HookProc("ledger_drivers:with_child", {"pid_file": str(pid_file)}, tmp_path, env) as p:
+        p.wait_at("child")
+        child = int(pid_file.read_text())
+        assert _pid_exists(child)
+        p.kill(signal.SIGKILL)  # the target dies; its child would be orphaned
+        p.result()
+    # close() killed the whole process group. Wait (bounded) for init to reap it.
+    deadline = time.monotonic() + 10
+    while _pid_exists(child) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not _pid_exists(child)

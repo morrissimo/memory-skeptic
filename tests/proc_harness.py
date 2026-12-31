@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,8 +41,11 @@ class HookProc:
         self._out = (self.dir / "stdout").open("w+b")
         self._err = (self.dir / "stderr").open("w+b")
         self.cmd = [sys.executable, str(TARGET), target, str(self.cp_dir), json.dumps(args)]
+        # Its own session and process group, so close() can kill anything it starts
+        # too (Task 4.4's hook will start a fake `claude`).
         self.proc = subprocess.Popen(
-            self.cmd, stdin=subprocess.DEVNULL, stdout=self._out, stderr=self._err, env=env, cwd=tmp
+            self.cmd, stdin=subprocess.DEVNULL, stdout=self._out, stderr=self._err, env=env, cwd=tmp,
+            start_new_session=True,
         )
         self.seq = 0  # number of the next checkpoint to arrive
         self.parked: str | None = None  # checkpoint the process is waiting at, if known
@@ -72,13 +76,19 @@ class HookProc:
         self._err.close()
 
     def _kill(self) -> None:
-        """SIGKILL the process if it is still running, and reap it (bounded)."""
-        if self.proc.poll() is None:
-            self.proc.kill()
-            try:
-                self.proc.wait(WAIT)
-            except subprocess.TimeoutExpired:
-                pass
+        """SIGKILL the whole process group (the target and any children), and reap the target.
+
+        Runs even after the target exited, so children it left behind are killed too.
+        The group id is the target's pid (``start_new_session``).
+        """
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing left in the group
+        try:
+            self.proc.wait(WAIT)
+        except subprocess.TimeoutExpired:
+            pass
 
     def _stderr(self) -> str:
         """Whatever the process has written to stderr so far (it writes through its own fd)."""

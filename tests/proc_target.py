@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -37,7 +38,7 @@ POLL = 0.005
 ORPHANED = 3
 
 
-def marker_checkpoint(cp_dir: Path) -> object:
+def marker_checkpoint(cp_dir: Path) -> Callable[[str], None]:
     """Build the replacement ``_checkpoint``: production assertion, then the marker handshake."""
     orig = memory_check._checkpoint
     seq = 0
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("checkpoint_dir", type=Path)
     parser.add_argument("args", help="JSON arguments")
     ns = parser.parse_args(argv)
-    memory_check._checkpoint = marker_checkpoint(ns.checkpoint_dir)  # type: ignore[assignment]
+    memory_check._checkpoint = marker_checkpoint(ns.checkpoint_dir)
     memory_check.install_terminate_handler()
     module_name, func_name = ns.target.split(":")
     func = getattr(importlib.import_module(module_name), func_name)
