@@ -2457,6 +2457,78 @@ def writer_elsewhere(
     return False
 
 
+# ---- views ----
+
+
+def ledgered_folders(state_dir: Path) -> dict[str, Ledger | None]:
+    """Every ledger in ``state_dir``, keyed by the folder it records.
+
+    A corrupt ledger maps to None; the caller quarantines it under its lock and logs
+    ``ledger corrupt:<key>``. Its key is the folder named inside the file when the
+    JSON still says so, else the ledger file's own path. A missing state folder has
+    no ledgers.
+    """
+    out: dict[str, Ledger | None] = {}
+    try:
+        paths = sorted(state_dir.glob("ledger-*.json"))
+    except OSError:
+        return out
+    for p in paths:
+        try:
+            data = load_state(p)
+        except CorruptState:
+            out[str(p)] = None
+            continue
+        except OSError:
+            continue  # unreadable now (permissions, or deleted meanwhile): skip it this time
+        if data is None:
+            continue
+        try:
+            led = Ledger.from_json(data)
+        except CorruptState:
+            folder = data.get("folder")
+            out[folder if isinstance(folder, str) else str(p)] = None
+            continue
+        out[led.folder] = led
+    return out
+
+
+def _shortcut(entry: FileEntry) -> VersionRec | None:
+    """The settled record a stat pass may trust without reading the file, if any.
+
+    The record with the latest mtime among ``judged``, ``exempt`` and ``baseline``. A
+    ``judged`` record whose bytes were read within ε of their mtime is not trusted: a
+    rewrite in the same timestamp tick could keep both mtime and size (fails toward
+    hashing; review of PR 1, N6).
+    """
+    recs: list[VersionRec] = [r for r in (entry.baseline, entry.exempt) if r is not None]
+    if entry.judged is not None and entry.judged.at - entry.judged.mtime >= EPSILON:
+        recs.append(entry.judged)
+    return max(recs, key=lambda r: r.mtime) if recs else None
+
+
+def build_views(roles: Mapping[str, FolderRole], ledgers: Mapping[str, Ledger | None]) -> list[FolderView]:
+    """One ``FolderView`` per folder in ``roles``, in that order.
+
+    ``touched`` and ``home`` folders hash every file (``ledger`` None means first
+    sight). ``stat`` folders reuse a settled record's hash while the file's mtime and
+    size still match it (§3 "Stat pass"), and are skipped when they have no ledger.
+    Raises OSError if a folder exists but can't be listed.
+    """
+    views: list[FolderView] = []
+    for folder, role in roles.items():
+        led = ledgers.get(folder)
+        if role == "stat":
+            if led is None:
+                continue
+            shortcuts = {n: s for n, e in led.files.items() if (s := _shortcut(e)) is not None}
+            files = list_folder(Path(folder), shortcuts)
+        else:
+            files = list_folder(Path(folder))
+        views.append(FolderView(folder, role, files, led))
+    return views
+
+
 def main(
     stdin: TextIO,
     stdout: TextIO,
