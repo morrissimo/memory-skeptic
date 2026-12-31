@@ -17,10 +17,12 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
@@ -1555,6 +1557,140 @@ def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEnt
             d.stale_findings.append((folder, name, f.key))
         elif f.delivery == "pending" and (f.owner_session, f.owner_agent) == (inp.session, inp.agent):
             d.deliverable.append((folder, name, f.key))
+
+
+# ---- locks and runtime ----
+
+# Longest a check waits for a ledger or session lock. Each is held for one
+# read-modify-write of a small JSON file, so a long wait means something is wrong.
+SHORT_LOCK_WAIT = 5.0
+
+
+def _pid_exists(pid: int) -> bool:
+    """True if a process with this pid exists (it may belong to another user)."""
+    if pid <= 0:
+        # 0 and negative pids address process groups in os.kill, never one process.
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@dataclass
+class Runtime:
+    """The clocks, sleep and process table a check uses; tests swap in fakes."""
+
+    wall: Callable[[], float] = time.time
+    mono: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    pid: int = field(default_factory=os.getpid)
+    pid_exists: Callable[[int], bool] = _pid_exists
+
+
+class LockBusy(RuntimeError):
+    """A short lock stayed held by someone else for the whole wait."""
+
+
+class LockNesting(RuntimeError):
+    """A thread asked for a short lock while already holding one (forbidden: I4)."""
+
+
+# Which short lock, if any, the current thread holds. Per thread so that the
+# deterministic scheduler's threads each count as a separate process.
+_held = threading.local()
+
+
+def _lock_held() -> bool:
+    """True if the current thread holds a short lock."""
+    return getattr(_held, "path", None) is not None
+
+
+def _checkpoint(name: str) -> None:
+    """A named step boundary. Production: only checks that no lock is held there (I4).
+
+    Tests replace this module global to pause, terminate or kill a check at ``name``,
+    so call sites must look it up at call time (``_checkpoint(...)`` inside this module
+    does; never bind it to a local name).
+    """
+    assert not _lock_held(), f"lock held at checkpoint {name}"
+
+
+@contextmanager
+def short_lock(path: Path, rt: Runtime, wait: float = SHORT_LOCK_WAIT) -> Iterator[None]:
+    """Hold an exclusive ``flock`` on ``path`` for one read-modify-write.
+
+    Polls every ``LOCK_POLL`` seconds (``rt.sleep``/``rt.mono``) and raises ``LockBusy``
+    after ``wait``. Raises ``LockNesting`` if this thread already holds a short lock: no
+    check ever holds two (spec §3 State, I4). Without ``fcntl`` nothing is locked, as
+    with ``session_lock``; the nesting rule still applies.
+    """
+    if _lock_held():
+        raise LockNesting(f"{path.name} requested while holding {_held.path.name}")
+    if fcntl is None:
+        _held.path = path
+        try:
+            yield
+        finally:
+            _held.path = None
+        return
+    _private_dir(path.parent)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = rt.mono() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = rt.mono()
+                if now >= deadline:
+                    raise LockBusy(f"{path.name} busy for {wait:g}s") from None
+                rt.sleep(min(LOCK_POLL, deadline - now))
+        _held.path = path
+        try:
+            os.utime(fd)  # marks the lock as in use, for whatever prunes old lock files
+            yield
+        finally:
+            _held.path = None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def update_ledger[T](state_dir: Path, folder: Path, fn: Callable[[Ledger], T], rt: Runtime) -> T:
+    """Read-modify-write one folder's ledger under its lock; return ``fn``'s result.
+
+    A missing ledger starts as ``Ledger(str(folder), {})``. If ``fn`` raises, nothing
+    is saved. A corrupt ledger raises ``CorruptState`` before ``fn`` runs; the caller
+    decides whether to quarantine it.
+    """
+    path = ledger_path(state_dir, folder)
+    with short_lock(lock_for(path), rt):
+        data = load_state(path)
+        ledger = Ledger(str(folder), {}) if data is None else Ledger.from_json(data)
+        result = fn(ledger)
+        save_state(path, ledger.to_json())
+        return result
+
+
+def update_session[T](
+    state_dir: Path, session_id: str, agent_id: str | None, fn: Callable[[SessionRec], T], rt: Runtime
+) -> T:
+    """Read-modify-write one (session, agent) record under its lock; return ``fn``'s result.
+
+    A missing record starts empty. If ``fn`` raises, nothing is saved.
+    """
+    path = session_path(state_dir, session_id, agent_id)
+    with short_lock(lock_for(path), rt):
+        data = load_state(path)
+        rec = SessionRec(session_id, agent_id or "main") if data is None else SessionRec.from_json(data)
+        result = fn(rec)
+        save_state(path, rec.to_json())
+        return result
 
 
 def main(
