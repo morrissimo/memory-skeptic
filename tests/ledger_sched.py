@@ -75,11 +75,17 @@ class Scheduler:
     (no lock held at a checkpoint) fires inside workers.
     """
 
-    def __init__(self, seed: int, clock: FakeClock, wait: float = WAIT) -> None:
-        """Seed the random choice of worker; share ``clock`` among every worker."""
+    def __init__(self, seed: int, clock: FakeClock, wait: float = WAIT, start_wait: float = WAIT) -> None:
+        """Seed the random choice of worker; share ``clock`` among every worker.
+
+        ``wait`` bounds each ``step``; ``start_wait`` bounds a new thread's start in
+        ``spawn``, kept separate so a test can make ``wait`` short without making
+        thread start-up a race.
+        """
         self.rng = random.Random(seed)
         self.clock = clock
         self.wait = wait
+        self.start_wait = start_wait
         self.workers: dict[str, Worker] = {}
         self._runtimes: dict[str, FakeRuntime] = {}
         self._by_thread: dict[int, Worker] = {}
@@ -165,8 +171,8 @@ class Scheduler:
         self.workers[name] = w
         w.thread = threading.Thread(target=self._run, args=(w,), name=f"sched-{name}", daemon=True)
         w.thread.start()
-        if not w.back.wait(self.wait):
-            raise SchedulerError(f"worker {name} did not start within {self.wait}s")
+        if not w.back.wait(self.start_wait):
+            raise SchedulerError(f"worker {name} did not start within {self.start_wait}s")
         return w
 
     def step(self, name: str | None = None) -> str | None:

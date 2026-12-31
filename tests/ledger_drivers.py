@@ -8,12 +8,15 @@ under the deterministic scheduler and in a killable subprocess. Every pause poin
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
 import memory_check
 from memory_check import (
+    Claim,
     DiskFile,
     FileEntry,
     Holder,
@@ -21,30 +24,32 @@ from memory_check import (
     Runtime,
     StoredFinding,
     Terminated,
+    claim_live,
+    claim_owed,
     commit_judged,
     file_version,
-    place_claim,
     release_claim,
     update_ledger,
 )
 
+# Events a driver appends to ``record``, each as (event, hash):
+#   "runner"      the version's bytes were sent to the (scripted) runner
+#   "committed"   the verdict was recorded
+#   "superseded"  the commit found the claim gone or replaced; result discarded
+#   "changed"     the bytes no longer matched the claim, so nothing was sent (step 3)
+#   "stolen"      a commit succeeded while another check's live claim covered that
+#                 version: the nonce guard failed (an oracle check, not a driver path)
+Record = list[tuple[str, str]]
 
-def _claim(state_dir: Path, folder: Path, name: str, holder: Holder, h: str, rt: Runtime) -> memory_check.Claim | str:
-    """Under the ledger lock, claim version ``h`` of ``name``; or say why not.
 
-    Returns the claim, ``"settled"`` when that version is already judged (re-checked
-    under the lock, since another check may have committed it after this one looked),
-    or ``"claimed_elsewhere"`` when a live claim by another process covers it.
+def _claim(state_dir: Path, folder: Path, name: str, holder: Holder, rt: Runtime) -> Claim | str:
+    """Claim the version on disk now, through ``claim_owed`` (one ledger lock hold).
+
+    Returns the claim, or the outcome's status when no claim was placed (``settled``,
+    ``claimed_elsewhere``, ``unreadable``, ``gone``).
     """
-
-    def fn(led: Ledger) -> memory_check.Claim | str:
-        entry = led.files.setdefault(name, FileEntry())
-        if entry.judged is not None and entry.judged.hash == h:
-            return "settled"
-        claim = place_claim(entry, h, holder, rt.wall(), rt.pid_exists)
-        return "claimed_elsewhere" if claim is None else claim
-
-    return update_ledger(state_dir, folder, fn, rt)
+    out = claim_owed(state_dir, folder, [name], holder, rt)[name]
+    return out.claim if out.status == "claimed" and out.claim is not None else out.status
 
 
 def claim_then_commit(
@@ -54,28 +59,37 @@ def claim_then_commit(
     holder: Holder,
     rt: Runtime,
     verdict: str,
-    record: list[tuple[str, str]] | None = None,
+    record: Record | None = None,
 ) -> str:
-    """One check of one file: claim, read, "audit", commit by nonce.
+    """One check of one file: look, claim, read, "audit", commit by nonce.
 
-    Returns ``"committed"`` or ``"superseded"`` (the commit found another nonce, or
-    bytes that no longer match the claim), or, when no claim was placed, ``"settled"``
-    or ``"claimed_elsewhere"``. ``verdict`` is ``"clean"`` or ``"issue"`` (one pending
-    finding). Checkpoints: ``"claimed"``, ``"before_runner"``, ``"after_runner"``.
-    ``record``, if given, receives ``(hash, outcome)`` for the version read.
+    The lock-free look (``file_version``) only says the file may be owed; the claim
+    re-hashes under the lock (``claim_fresh``). Returns ``"committed"``,
+    ``"superseded"`` or ``"changed"`` (see ``Record``), or the claim status when no
+    claim was placed. ``verdict`` is ``"clean"`` or ``"issue"`` (one pending finding).
+    Checkpoints: ``"hashed"``, ``"claimed"``, ``"before_runner"``, ``"after_runner"``.
     """
+    rec: Record = record if record is not None else []
     path = folder / name
-    disk0 = file_version(path)
-    if disk0.hash is None:
+    if file_version(path).hash is None:  # the lock-free pass (spec §3 step 1)
         return "unreadable"
-    claim = _claim(state_dir, folder, name, holder, disk0.hash, rt)
+    memory_check._checkpoint("hashed")
+    claim = _claim(state_dir, folder, name, holder, rt)
     if isinstance(claim, str):
         return claim
     memory_check._checkpoint("claimed")
     # Read the bytes once; the verdict is about exactly these bytes (spec §3 step 3).
-    st = path.stat()
-    data = path.read_bytes()
+    with path.open("rb") as f:
+        st = os.fstat(f.fileno())
+        data = f.read()
     disk = DiskFile(name, hashlib.sha256(data).hexdigest(), st.st_mtime, st.st_size)
+    if disk.hash != claim.hash:
+        # Changed since the claim: leave it out (step 4c's re-claim is Task 4.1's).
+        update_ledger(state_dir, folder, lambda led: release_claim(led.files.setdefault(name, FileEntry()),
+                                                                  claim.nonce), rt)
+        rec.append(("changed", claim.hash))
+        return "changed"
+    rec.append(("runner", disk.hash))
     memory_check._checkpoint("before_runner")
     findings = []
     if verdict == "issue":
@@ -88,14 +102,18 @@ def claim_then_commit(
 
     def commit(led: Ledger) -> bool:
         entry = led.files.setdefault(name, FileEntry())
+        other = entry.claim
+        robbed = (other is not None and other.nonce != claim.nonce and other.hash == disk.hash
+                  and claim_live(other, rt.wall(), rt.pid_exists))
         if commit_judged(entry, claim.nonce, disk, rt.wall(), False, False, findings):
+            if robbed:
+                rec.append(("stolen", disk.hash))
             return True
-        release_claim(entry, claim.nonce)  # still ours only if the bytes changed under it
+        release_claim(entry, claim.nonce)  # no-op unless the claim is still ours
         return False
 
     outcome = "committed" if update_ledger(state_dir, folder, commit, rt) else "superseded"
-    if record is not None:
-        record.append((disk.hash, outcome))
+    rec.append((outcome, disk.hash))
     return outcome
 
 
@@ -106,9 +124,7 @@ def hold_claim_with(state_dir: Path, folder: Path, name: str, holder: Holder, rt
     ``"terminated"``: the pattern Task 4.4 applies to the whole hook. A SIGKILL leaves
     the claim behind, to die with the pid.
     """
-    disk = file_version(folder / name)
-    assert disk.hash is not None, f"{name} unreadable"
-    claim = _claim(state_dir, folder, name, holder, disk.hash, rt)
+    claim = _claim(state_dir, folder, name, holder, rt)
     if isinstance(claim, str):
         return claim
     nonce = claim.nonce
@@ -154,6 +170,19 @@ def checkpoints(args: dict[str, Any]) -> list[str]:
     if args.get("block"):
         time.sleep(float(args["block"]))
     return list(args["names"])
+
+
+def with_child(args: dict[str, Any]) -> int:
+    """Harness self-test target: start a long ``sleep`` child, write its pid, pause at "child".
+
+    Stands in for Task 4.4's hook with a fake ``claude`` running.
+    """
+    child = subprocess.Popen(["sleep", "30"])
+    Path(args["pid_file"]).write_text(str(child.pid))
+    memory_check._checkpoint("child")
+    child.kill()
+    child.wait()
+    return child.pid
 
 
 def _real_holder(args: dict[str, Any]) -> tuple[Runtime, Holder]:
