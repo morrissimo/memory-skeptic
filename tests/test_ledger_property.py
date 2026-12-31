@@ -6,6 +6,7 @@ Seeds are ``range(MC_PROPERTY_SEEDS)`` (default 200); a failure names its seed a
 import hashlib
 import os
 import random
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,7 @@ from ledger_sim import (
     DecideDriver,
     KeepJudgedOnStaleDriver,
     NeverJudgeDriver,
+    NoEvidenceDriver,
     World,
     check_decision,
     check_invariants,
@@ -23,16 +25,47 @@ from ledger_sim import (
     killed_before_delivery,
     run_seed,
 )
-from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding
+from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding, ledger_path
 
 SEEDS = range(int(os.environ.get("MC_PROPERTY_SEEDS", "200")))
 PR1_KINDS = ["write_tool", "write_unseen", "revert", "delete", "stop"]
+PR3_DECIDE_KINDS = PR1_KINDS + ["ledger_loss"]
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_decide_driver_keeps_invariants(seed, tmp_path):
     violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR1_KINDS)
     assert violations == [], f"seed {seed}: {violations}"
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_decide_driver_first_sight_and_ledger_loss(seed, tmp_path):  # Task 3.3
+    violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=seed % 2 == 0)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+def test_oracle_catches_a_bypassed_binding_rule(tmp_path):
+    # Without the session's evidence, first-sight baselines bind and its writes go unaudited.
+    caught = [s for s in range(20) if run_seed(s, NoEvidenceDriver(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=True)]
+    assert len(caught) >= 10
+
+
+def test_home_role_and_first_sight_occur(tmp_path):
+    roles: set[str] = set()
+    first: list[bool] = []
+    orig = DecideDriver.stop
+
+    class Spy(DecideDriver):
+        def stop(self, world, session):
+            for folder in world.folders():
+                touched = folder in world.touched_at[session]
+                roles.add("touched" if touched else ("home" if folder == world.home(session) else "stat"))
+                first.append(not ledger_path(world.state_dir, Path(folder)).exists())
+            orig(self, world, session)
+
+    for s in range(5):
+        run_seed(s, Spy(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=True)
+    assert roles == {"touched", "home", "stat"} and any(first)
 
 
 def test_oracle_catches_a_skipped_version(tmp_path):

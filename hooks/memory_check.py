@@ -1538,16 +1538,93 @@ def record_judged(
     entry.fails_hash = None
 
 
+RecordKind = Literal["baseline", "exempt", "judged"]
+
+
+def record_binds(
+    kind: RecordKind, rec: VersionRec, no_excerpt: bool, file_ev: list[Ev], folder_ev: list[Ev], first_ts: float | None
+) -> bool:
+    """Whether a record settles its version for a session with this evidence (§3 "When a record does not bind").
+
+    A ``baseline``, an ``exempt``, or a no-excerpt ``judged`` record does not bind a
+    session that may have written the version: (a) it has file-level evidence at or
+    after ``rec.mtime − ε``; or (b), for ``baseline``/``exempt`` only, it has
+    folder-level evidence at or before ``rec.mtime + ε`` and its first record is at or
+    before ``rec.mtime``. A ``judged`` record made with an excerpt always binds.
+    """
+    if kind == "judged" and not no_excerpt:
+        return True
+    if any(e.ts >= rec.mtime - EPSILON for e in file_ev):
+        return False
+    if kind != "judged" and first_ts is not None and first_ts <= rec.mtime:
+        if any(e.ts <= rec.mtime + EPSILON for e in folder_ev):
+            return False
+    return True
+
+
+def settled_for(entry: FileEntry, disk: DiskFile, tf: TouchedFolder | None, first_ts: float | None) -> bool:
+    """``is_settled`` plus the binding rule, for a file in a folder this session touched.
+
+    Some record must be at the disk's hash *and* bind this session (``record_binds``).
+    ``tf`` is this session's evidence for the file's folder (None: no evidence).
+    """
+    if disk.hash is None:
+        return False
+    file_ev = tf.file_ev.get(disk.name, []) if tf is not None else []
+    folder_ev = tf.folder_ev if tf is not None else []
+    recs: list[tuple[RecordKind, VersionRec | None, bool]] = [
+        ("judged", entry.judged, entry.judged.no_excerpt if entry.judged else False),
+        ("baseline", entry.baseline, False),
+        ("exempt", entry.exempt, False),
+    ]
+    return any(
+        rec is not None and rec.hash == disk.hash and record_binds(kind, rec, nx, file_ev, folder_ev, first_ts)
+        for kind, rec, nx in recs
+    )
+
+
+def choose_excerpt(file_ev: list[Ev], folder_ev: list[Ev], mtime: float) -> Ev | None:
+    """The evidence whose transcript is the excerpt (§3 Excerpt).
+
+    The latest file-level evidence; else the latest folder-level evidence timestamped
+    at or before ``mtime + ε``; else None (the file is audited with no excerpt).
+    """
+    if file_ev:
+        return max(file_ev, key=lambda e: e.ts)
+    usable = [e for e in folder_ev if e.ts <= mtime + EPSILON]
+    return max(usable, key=lambda e: e.ts) if usable else None
+
+
+def folder_roles(
+    home: Path | None, extra: Path | None, touched: Iterable[str], ledgered: Iterable[str]
+) -> dict[str, FolderRole]:
+    """Each covered folder's role: ``touched``; else ``home`` (the home and extra folders); else ``stat``.
+
+    ``stat`` folders are every other folder that has a ledger.
+    """
+    roles: dict[str, FolderRole] = {str(f): "touched" for f in touched}
+    for f in (home, extra):
+        if f is not None:
+            roles.setdefault(str(f), "home")
+    for f in ledgered:
+        roles.setdefault(str(f), "stat")
+    return roles
+
+
 def decide(inp: DecideInput) -> Decision:
     """Compute what this check owes, logs and delivers. Pure: no I/O, no clock reads.
 
     Folders are visited in input order and files in name order, so the output is
-    deterministic.
+    deterministic. In a touched folder, a version is settled only by a record that
+    binds this session (``settled_for``). First sight records every file as a
+    baseline and then applies the same rule to those baselines, so a file this
+    session may have written is owed at once (§3 "First sight").
     """
     d = Decision()
     for view in inp.folders:
         first_sight = view.ledger is None
         entries = {} if view.ledger is None else view.ledger.files
+        tf = inp.touched.get(view.folder) if view.role == "touched" else None
         for name in sorted(view.files):
             disk = view.files[name]
             entry = entries.get(name)
@@ -1558,15 +1635,22 @@ def decide(inp: DecideInput) -> Decision:
                     d.unreadable.append((view.folder, name))
                 continue
             if first_sight:
-                # Accept what is there now unaudited (G11); settled from here on.
-                d.baseline_new.append((view.folder, name, VersionRec(disk.hash, disk.mtime, disk.size)))
-                continue
+                # Accept what is there now unaudited (G11); settled from here on, unless
+                # it does not bind this session (then it is owed, below).
+                base = VersionRec(disk.hash, disk.mtime, disk.size)
+                d.baseline_new.append((view.folder, name, base))
+                if view.role != "touched" or settled_for(FileEntry(baseline=base), disk, tf, inp.first_ts):
+                    continue
             if entry is not None:
                 _findings_to_act_on(inp, view.folder, name, entry, disk.hash, d)
-            if entry is not None and is_settled(entry, disk):
-                continue
+                settled = settled_for(entry, disk, tf, inp.first_ts) if view.role == "touched" else is_settled(entry, disk)
+                if settled:
+                    continue
             if view.role == "touched":
-                item = OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=None)
+                file_ev = tf.file_ev.get(name, []) if tf is not None else []
+                folder_ev = tf.folder_ev if tf is not None else []
+                excerpt = choose_excerpt(file_ev, folder_ev, disk.mtime)
+                item = OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=excerpt)
                 claim = entry.claim if entry is not None else None
                 if (
                     claim is not None and claim.hash == disk.hash and claim.pid != inp.pid

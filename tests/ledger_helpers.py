@@ -22,6 +22,7 @@ from memory_check import (
     Ledger,
     Runtime,
     StoredFinding,
+    TouchedFolder,
     VersionRec,
 )
 
@@ -121,6 +122,11 @@ def df(name: str, hash: str | None, mtime: float = 1.0, size: int = 1) -> DiskFi
 def ev(ts: float, transcript: str = "/t.jsonl", agent: str = "main") -> Ev:
     """An evidence record at ``ts`` from a default transcript."""
     return Ev(transcript=transcript, ts=ts, agent=agent)
+
+
+def tf(file_ev: dict[str, list[Ev]] | None = None, folder_ev: list[Ev] | None = None) -> TouchedFolder:
+    """A TouchedFolder with the given file-level and folder-level evidence."""
+    return TouchedFolder(folder_ev=list(folder_ev or []), file_ev=dict(file_ev or {}))
 
 
 def view(role: str, files: list[DiskFile], ledger: Ledger | None, folder: str = FOLDER) -> FolderView:

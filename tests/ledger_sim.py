@@ -25,10 +25,12 @@ from typing import Literal, Protocol
 from memory_check import (
     DecideInput,
     Decision,
+    Ev,
     FileEntry,
     FolderView,
     Ledger,
     StoredFinding,
+    TouchedFolder,
     decide,
     hash8,
     ledger_path,
@@ -43,6 +45,10 @@ PROJECTS = ("p0", "p1")
 SESSIONS = {"s0": "p0", "s1": "p0", "s2": "p1"}
 FILE_NAMES = ("MEMORY.md", "a.md", "b.md", "c.md")
 START_WALL = 1_800_000_000.0
+# Sessions that touch their home folder at the start; s1 starts with p0 in the ``home`` role.
+HOME_TOUCHED = frozenset({"s0", "s2"})
+# Files already in every folder in a first-sight world, older than every session.
+BACKLOG = ("MEMORY.md", "a.md")
 
 Via = Literal["tool", "bash", "unseen"]
 
@@ -122,6 +128,13 @@ class World:
     stops: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     # session -> folder -> first time the session wrote to or touched it (ground truth).
     touched_at: dict[str, dict[str, float]] = field(default_factory=lambda: defaultdict(dict))
+    # session -> folder -> the evidence its transcript holds (ground truth for DecideDriver;
+    # the real hook derives the same from the transcript records).
+    evidence: dict[str, dict[str, TouchedFolder]] = field(default_factory=lambda: defaultdict(dict))
+    # session -> time of its first transcript record.
+    first_ts: dict[str, float] = field(default_factory=dict)
+    # folder -> times its ledger was lost (deleted); re-audits across a loss are allowed (I3).
+    ledger_losses: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     judgments: list[Judgment] = field(default_factory=list)
     computed: list[Computed] = field(default_factory=list)
     log_lines: list[str] = field(default_factory=list)
@@ -132,15 +145,16 @@ class World:
     events: list[str] = field(default_factory=list)
 
     @classmethod
-    def create(cls, root: Path, driver: Driver) -> World:
-        """Lay out the projects and an empty ledger per memory folder (PR 1: no first sight).
+    def create(cls, root: Path, driver: Driver, first_sight: bool = False) -> World:
+        """Lay out the projects and the sessions.
 
-        Every session touches its own project's memory folder from the start, so the
-        ``home`` role (home folder not touched) never occurs, and with every ledger
-        present neither does first sight.
+        Sessions in ``HOME_TOUCHED`` touch their home folder at the start (folder-level
+        evidence, like a ``cd`` into it); the others start with it untouched, so their
+        Stops see it in the ``home`` role until they write there.
 
-        TODO(Task 3.3): add sessions that start without touching their home folder, and
-        the ``first_sight`` / ``ledger_loss`` event kinds, so those paths run here too.
+        Without ``first_sight``, every memory folder starts with an empty ledger. With
+        it, there are no ledgers and each folder holds a backlog of files written before
+        any session started (G11: they must stay baseline unless a session writes them).
         """
         root.mkdir(parents=True, exist_ok=True)
         root = root.resolve()
@@ -148,11 +162,32 @@ class World:
         for p in PROJECTS:
             (w.projects_root / p / "memory").mkdir(parents=True)
             folder = w.memory(p)
-            save_state(ledger_path(w.state_dir, Path(folder)), Ledger(folder, {}).to_json())
+            if first_sight:
+                w.now = START_WALL - 100.0
+                for name in BACKLOG:
+                    w.write(folder, name, None, None, "unseen")
+                w.now = START_WALL
+            else:
+                save_state(ledger_path(w.state_dir, Path(folder)), Ledger(folder, {}).to_json())
+        w.last_written = None
         for s in w.session_ids:
             w.transcript(s).touch()
-            w.touched_at[s][w.home(s)] = w.now
+            w.first_ts[s] = w.now
+            if s in HOME_TOUCHED:
+                w.touch_folder(s, w.home(s))
         return w
+
+    def touch_folder(self, session: str, folder: str) -> None:
+        """Record folder-level evidence: ``session`` touched ``folder`` now without naming a file."""
+        self.touched_at[session].setdefault(folder, self.now)
+        tf = self.evidence[session].setdefault(folder, TouchedFolder())
+        tf.folder_ev.append(Ev(str(self.transcript(session)), self.now))
+
+    def note_file_evidence(self, session: str, folder: str, name: str) -> None:
+        """Record file-level evidence: ``session``'s transcript names ``folder/name`` now."""
+        self.touched_at[session].setdefault(folder, self.now)
+        tf = self.evidence[session].setdefault(folder, TouchedFolder())
+        tf.file_ev.setdefault(name, []).append(Ev(str(self.transcript(session)), self.now))
 
     def memory(self, project: str) -> str:
         """A project's memory folder, as the resolved path string the ledger is keyed by."""
@@ -207,7 +242,8 @@ class World:
             f.write(json.dumps(record) + "\n")
 
     def tool_write_record(self, session: str, path: Path) -> None:
-        """Record a Write tool call on ``path`` in the session's transcript."""
+        """Record a Write tool call on ``path`` in the session's transcript (file-level evidence)."""
+        self.note_file_evidence(session, str(path.parent), path.name)
         self.append_record(session, {
             "type": "assistant",
             "cwd": str(self.root),
@@ -290,6 +326,14 @@ def ev_delete(world: World, rng: random.Random) -> None:
     world.events.append(f"delete {world.short(folder)}/{name}")
 
 
+def ev_ledger_loss(world: World, rng: random.Random) -> None:
+    """A folder's ledger file disappears (deleted by hand, lost with the state folder)."""
+    folder = rng.choice(world.folders())
+    ledger_path(world.state_dir, Path(folder)).unlink(missing_ok=True)
+    world.ledger_losses[folder].append(world.now)
+    world.events.append(f"ledger_loss {world.short(folder)}")
+
+
 def do_stop(world: World, session: str) -> None:
     """Run one Stop of ``session`` through the driver, then the per-Stop invariants."""
     world.stops[session].append(world.now)
@@ -310,6 +354,7 @@ EVENT_KINDS: dict[str, Callable[[World, random.Random], None]] = {
     "revert": ev_revert,
     "delete": ev_delete,
     "stop": ev_stop,
+    "ledger_loss": ev_ledger_loss,
 }
 
 
@@ -322,8 +367,8 @@ class DecideDriver:
     Verdicts are scripted from the hash, so runs are deterministic: about half of
     versions get one finding. For about half of those, the Stop "is killed" between
     commit and delivery, so the finding stays ``pending`` for a later Stop (§8 case 10).
-    Touched folders come from the world's ground truth, which stands in for the
-    transcript evidence the real hook derives.
+    Touched folders and their evidence come from the world's ground truth, which stands
+    in for the transcript evidence the real hook derives.
     """
 
     judge = True
@@ -347,7 +392,8 @@ class DecideDriver:
             ledgers[folder] = None if data is None else Ledger.from_json(data)
             role = "touched" if folder in touched else ("home" if folder == world.home(session) else "stat")
             views.append(FolderView(folder, role, list_folder(Path(folder)), ledgers[folder]))
-        decision = decide(DecideInput(session=session, agent=agent, now=world.now, folders=views))
+        decision = decide(DecideInput(session=session, agent=agent, now=world.now, folders=views,
+                                      touched=world.evidence[session], first_ts=world.first_ts[session]))
         world.note_violations(check_decision(world, session, agent, views, decision))
         files = {v.folder: v.files for v in views}
         led = {f: (l if l is not None else Ledger(f, {})) for f, l in ledgers.items()}
@@ -423,6 +469,19 @@ def drop_stale(entry: FileEntry, key: str, clear_judged: bool = True) -> None:
             entry.judged = None
 
 
+class NoEvidenceDriver(DecideDriver):
+    """A broken driver that hides the session's evidence from ``decide``, so first-sight
+    baselines always bind (the binding rule is bypassed); the oracle must catch it."""
+
+    def stop(self, world: World, session: str) -> None:
+        """Run the Stop with the session's evidence hidden."""
+        saved = world.evidence.pop(session, {})
+        try:
+            super().stop(world, session)
+        finally:
+            world.evidence[session] = saved
+
+
 class NeverJudgeDriver(DecideDriver):
     """A broken driver that records everything except verdicts; the oracle must catch it."""
 
@@ -452,12 +511,13 @@ Invariant = Callable[[Observed], list[str]]
 
 
 def inv_i1_prime(o: Observed) -> list[str]:
-    """I1′ (coverage), PR 1 form: no first sight, so a version written through a seen tool
-    by a session that later Stops must be ``judged``.
+    """I1′ (coverage): a version written through a seen tool by a session that later
+    Stops must be ``judged``, first sight and lost ledgers included (a ``baseline`` is
+    allowed only for versions older than every session, which no session wrote).
 
     Checked after every Stop as well as at quiescence. Later PRs widen it: Bash writes,
-    ``fails ≥ 1``, live deferrals, the HAIKU_FLOOR budget condition, and the
-    ``baseline`` / ``exempt`` allowances.
+    ``fails ≥ 1``, live deferrals, the HAIKU_FLOOR budget condition, and the ``exempt``
+    allowance.
     """
     out = []
     for (folder, name), cur in sorted(o.world.current.items()):
@@ -466,7 +526,9 @@ def inv_i1_prime(o: Observed) -> list[str]:
         a = o.world.history[(folder, name)][-1]  # the write that produced the current content
         if a.via != "tool" or a.writer_session is None:
             continue
-        if not any(t > a.at for t in o.world.stops[a.writer_session]):
+        # A lost ledger forgets every verdict; the writer's next Stop restores it.
+        since = max([a.at] + o.world.ledger_losses.get(folder, []))
+        if not any(t > since for t in o.world.stops[a.writer_session]):
             continue
         ledger = o.ledgers.get(folder)
         e = ledger.files.get(name) if ledger else None
@@ -505,7 +567,9 @@ def inv_i2(o: Observed) -> list[str]:
 
 def inv_i3(o: Observed) -> list[str]:
     """I3 (economy): no version judged twice, except a re-audit after the version was
-    written again (a revert to an older hash) and one re-audit of a no-excerpt verdict.
+    written again (a revert to an older hash), one re-audit of a no-excerpt verdict, and
+    a re-audit after the folder's ledger was lost (spec §3 "First sight": redundant
+    re-audits after a lost ledger are accepted).
 
     (The spec's third exception, failed calls, is not a judgment.)
     """
@@ -515,10 +579,14 @@ def inv_i3(o: Observed) -> list[str]:
     out = []
     for (folder, name, h), js in sorted(by_version.items()):
         writes = [a.at for a in o.world.history[(folder, name)] if a.hash == h]
+        losses = o.world.ledger_losses.get(folder, [])
         excerpt_redo_used = False
         for prev, nxt in zip(js, js[1:]):
             if any(prev.at < t <= nxt.at for t in writes):
                 continue  # written again in between: a revert
+            if any(prev.at <= t <= nxt.at for t in losses):
+                excerpt_redo_used = False
+                continue  # the ledger was lost in between: first sight again
             if prev.no_excerpt and not nxt.no_excerpt and not excerpt_redo_used:
                 excerpt_redo_used = True
                 continue
@@ -586,15 +654,16 @@ def check_invariants(world: World, state_dir: Path, log_lines: list[str], delive
     return out
 
 
-def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40) -> list[str]:
+def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40, first_sight: bool = False) -> list[str]:
     """Run ``steps`` random events from ``kinds`` in a fresh world, then one Stop per
     session, then check; return every violation found during and after the run.
 
+    ``first_sight`` starts the world with no ledgers and a backlog (``World.create``).
     When there are violations, the last message is the event trace, so a failure shows
     how to reproduce it.
     """
     rng = random.Random(seed)
-    world = World.create(driver.root / str(seed), driver)
+    world = World.create(driver.root / str(seed), driver, first_sight=first_sight)
     for _ in range(steps):
         world.tick(rng)
         EVENT_KINDS[rng.choice(list(kinds))](world, rng)
