@@ -114,6 +114,21 @@ def test_state_folder_created_owner_only(tmp_path):
     assert (tmp_path / "state").stat().st_mode & 0o777 == 0o700
 
 
+def test_existing_state_folder_tightened_to_owner_only(tmp_path):  # review nit N3
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)
+    state.chmod(0o755)
+    save_state(state / "x.json", {"a": 1})
+    assert state.stat().st_mode & 0o777 == 0o700
+
+
+def test_deeply_nested_json_is_corrupt(tmp_path):  # review nit N5
+    p = tmp_path / "ledger-x.json"
+    p.write_text("[" * 100_000 + "]" * 100_000)
+    with pytest.raises(CorruptState):
+        load_state(p)
+
+
 def test_failed_save_leaves_old_file_and_no_temp(tmp_path, monkeypatch):
     p = tmp_path / "x.json"
     save_state(p, {"v": 1})

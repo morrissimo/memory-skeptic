@@ -1268,16 +1268,35 @@ def load_state(path: Path) -> dict | None:
         return None
     try:
         data = json.loads(raw)
-    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError are both ValueErrors
-        raise CorruptState(f"{path.name}: {e}") from e
+    # JSONDecodeError and UnicodeDecodeError are ValueErrors; very deep nesting is a RecursionError.
+    except (ValueError, RecursionError) as e:
+        raise CorruptState(f"{path.name}: {type(e).__name__}: {str(e)[:200]}") from e
     if not isinstance(data, dict):
         raise CorruptState(f"{path.name}: top level is {type(data).__name__}, not an object")
     return data
 
 
+def _private_dir(d: Path) -> None:
+    """Create ``d`` (and parents) if needed and make ``d`` itself owner-only.
+
+    ``mkdir(mode=…)`` sets the mode of a new leaf only, so a state folder that already
+    exists (e.g. created by v0.3.0) is tightened here too. Best effort: a folder this user
+    does not own keeps its mode.
+    """
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if d.stat().st_mode & 0o777 != 0o700:
+            os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
 def save_state(path: Path, data: dict) -> None:
-    """Write a state file atomically and owner-only (temp file in the same folder, then replace)."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Write a state file atomically and owner-only (temp file in the same folder, then replace).
+
+    The folder holding it is made owner-only too (``_private_dir``).
+    """
+    _private_dir(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         os.fchmod(fd, 0o600)
