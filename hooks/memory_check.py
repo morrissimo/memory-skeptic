@@ -29,7 +29,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import Any, Literal, Self, TextIO
@@ -2144,6 +2144,169 @@ def record_hits(rec: dict, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit
             for s in tool_input_strings(block.get("input")):
                 hits |= match_string(s, cwd, mf, env)
     return hits
+
+
+# ---- scan ----
+
+# Read the anchor line backwards in chunks of this many bytes.
+_ANCHOR_CHUNK = 65_536
+
+
+def _parse_ts(rec: dict) -> float | None:
+    """A record's ISO-8601 ``timestamp`` as epoch seconds (naive means UTC); None if missing or bad."""
+    raw = rec.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def record_ts(rec: dict, fallback: float) -> float:
+    """A record's timestamp, or ``fallback`` (callers pass the scan's wall time) if missing or bad.
+
+    A late fallback fails toward auditing: evidence that looks recent unbinds records.
+    """
+    ts = _parse_ts(rec)
+    return fallback if ts is None else ts
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """One ``scan_delta`` result.
+
+    ``offset`` and ``anchor`` are where the next scan starts. ``first_ts`` is the first
+    record timestamp when the scan started at byte 0, else None. ``unscanned_bytes`` is
+    the file's size minus where this scan started (the advance rule in Task 3.6).
+    """
+
+    records: list[dict]
+    offset: int
+    anchor: str | None
+    first_ts: float | None
+    rescanned: bool
+    unscanned_bytes: int
+
+
+def _sha(data: bytes) -> str:
+    """sha256 hex digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _anchor_before(f: Any, offset: int) -> str | None:
+    """sha256 of the complete line ending at ``offset`` (newline included); None if there is none.
+
+    Reads backwards in chunks, so a long line costs only its own length.
+    """
+    if offset <= 0:
+        return None
+    f.seek(offset - 1)
+    if f.read(1) != b"\n":
+        return None  # the offset is not at a line boundary
+    buf, pos = b"", offset
+    while pos > 0:
+        start = max(0, pos - _ANCHOR_CHUNK)
+        f.seek(start)
+        buf = f.read(pos - start) + buf
+        pos = start
+        i = buf.rfind(b"\n", 0, len(buf) - 1)
+        if i != -1:
+            return _sha(buf[i + 1 :])
+    return _sha(buf)
+
+
+def scan_delta(
+    path: Path, offset: int, anchor: str | None, keep: Callable[[bytes], bool] | None = None
+) -> ScanResult:
+    """Read the transcript's complete lines from ``offset`` on.
+
+    ``anchor`` is the sha256 of the last complete line before ``offset``. If the file is
+    now shorter than ``offset``, or that line changed (the transcript was rewritten),
+    the scan restarts at 0 with ``rescanned=True``: a stale offset must never skip
+    records. A half-written last line is left for the next scan. ``keep``, if given, is
+    a cheap byte-level test; lines failing it are not parsed (``first_ts`` still is).
+    Raises OSError if the file can't be read.
+    """
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        start, rescanned = offset, False
+        if offset < 0 or offset > size or (offset > 0 and (anchor is None or _anchor_before(f, offset) != anchor)):
+            start, rescanned = 0, True
+        f.seek(start)
+        data = f.read(size - start)
+    end = data.rfind(b"\n")
+    if end == -1:
+        return ScanResult([], start, anchor if not rescanned else None, None, rescanned, size - start)
+    chunk = data[: end + 1]
+    lines = chunk.split(b"\n")[:-1]
+    records: list[dict] = []
+    first_ts: float | None = None
+    for raw in lines:
+        if start == 0 and first_ts is None:
+            rec = _parse_line(raw)
+            first_ts = _parse_ts(rec) if rec is not None else None
+            if rec is not None and (keep is None or keep(raw)):
+                records.append(rec)
+            continue
+        if keep is not None and not keep(raw):
+            continue
+        rec = _parse_line(raw)
+        if rec is not None:
+            records.append(rec)
+    last = chunk[chunk.rfind(b"\n", 0, len(chunk) - 1) + 1 :]
+    return ScanResult(records, start + end + 1, _sha(last), first_ts, rescanned, size - start)
+
+
+def evidence_from(
+    records: list[dict], transcript: str, agent: str, mf: MemoryFolders, env: Mapping[str, str], now: float
+) -> dict[str, TouchedFolder]:
+    """The evidence in ``records``, by folder: file-level hits by file name, folder-level hits apart.
+
+    Each hit becomes ``Ev(transcript, record_ts(rec, now), agent)``; duplicates collapse.
+    """
+    out: dict[str, TouchedFolder] = {}
+    for rec in records:
+        hits = record_hits(rec, mf, env)
+        if not hits:
+            continue
+        e = Ev(transcript, record_ts(rec, now), agent)
+        for h in sorted(hits, key=lambda h: (h.folder, h.name or "")):
+            tf = out.setdefault(h.folder, TouchedFolder())
+            evs = tf.folder_ev if h.name is None else tf.file_ev.setdefault(h.name, [])
+            if e not in evs:
+                evs.append(e)
+    return out
+
+
+def merge_touched(into: dict[str, TouchedFolder], new: dict[str, TouchedFolder]) -> bool:
+    """Merge ``new`` evidence into ``into`` without duplicates; True if anything was added.
+
+    A folder that was not in ``into`` counts as an addition even with no records.
+    """
+    added = False
+    for folder, tf in new.items():
+        if folder not in into:
+            into[folder] = TouchedFolder()
+            added = True
+        dst = into[folder]
+        for e in tf.folder_ev:
+            if e not in dst.folder_ev:
+                dst.folder_ev.append(e)
+                added = True
+        for name, evs in tf.file_ev.items():
+            lst = dst.file_ev.setdefault(name, [])
+            for e in evs:
+                if e not in lst:
+                    lst.append(e)
+                    added = True
+    return added
 
 
 def main(
