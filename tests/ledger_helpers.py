@@ -142,6 +142,61 @@ def finding(key: str, hash: str, owner: tuple[str, str] = ("s1", "main"),
                          raised_at=1.0)
 
 
+@dataclass
+class MatchWorld:
+    """A home folder ``F`` and a second project folder ``F2`` under a fake ``$HOME`` (Task 3.1).
+
+    Layout: ``root/home/.claude/projects/p/memory`` (= ``F``, the home folder, holding
+    ``a.md``) and ``root/home/.claude/projects/q/memory`` (= ``F2``, holding
+    ``other.md``). ``env`` sets ``HOME`` and ``CLAUDE_CONFIG_DIR``. ``F`` and ``F2`` are
+    resolved path strings, as hits report them.
+    """
+
+    root: Path
+    projects_root: Path
+    mf: Any
+    env: dict[str, str]
+    F: str
+    F2: str
+    home_cwd: Path
+
+
+def make_match_world(tmp_path: Path) -> MatchWorld:
+    """Build a ``MatchWorld`` under ``tmp_path``."""
+    from memory_check import memory_folders
+
+    root = tmp_path.resolve()
+    home = root / "home"
+    projects = home / ".claude" / "projects"
+    f, f2 = projects / "p" / "memory", projects / "q" / "memory"
+    f.mkdir(parents=True)
+    f2.mkdir(parents=True)
+    (f / "a.md").write_text("a\n")
+    (f2 / "other.md").write_text("o\n")
+    env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude")}
+    mf = memory_folders(projects, None, f)
+    return MatchWorld(root, projects, mf, env, str(f), str(f2), projects / "p")
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> MatchWorld:
+    """The matcher's world: see ``MatchWorld``."""
+    return make_match_world(tmp_path)
+
+
+def assistant_tool(tool: str, tool_input: dict, cwd: str | None = None, ts: str | None = None) -> dict:
+    """An assistant transcript record holding one ``tool_use`` block."""
+    rec: dict[str, Any] = {
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "name": tool, "input": tool_input}]},
+    }
+    if cwd is not None:
+        rec["cwd"] = cwd
+    if ts is not None:
+        rec["timestamp"] = ts
+    return rec
+
+
 def ledger_with(name: str, field: str, hash: str, findings: list[StoredFinding] | None = None,
                 mtime: float = 1.0, size: int = 1, no_excerpt: bool = False,
                 folder: str = FOLDER) -> Ledger:

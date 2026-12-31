@@ -18,6 +18,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -1922,6 +1923,227 @@ def claim_owed(
         return {n: claim_fresh(led, folder, n, holder, now, rt.pid_exists, settled) for n in wanted}
 
     return update_ledger(state_dir, folder, fn, rt)
+
+
+# ---- matcher ----
+
+
+@dataclass(frozen=True)
+class MemoryFolders:
+    """The memory folders a check knows about, every path resolved (symlinks followed).
+
+    ``home`` is the session's home folder (``transcript_path.parent / "memory"``) and
+    ``extra`` the ``CC_MEMORY_CHECK_MEMORY_DIR`` folder; either may be None. ``all`` is
+    every existing ``<projects_root>/*/memory`` folder, plus ``extra`` and ``home``.
+    ``spellings`` pairs each folder with every way it was written (as found and as
+    resolved), for the substring fallback.
+    """
+
+    home: Path | None
+    extra: Path | None
+    all: tuple[Path, ...]
+    spellings: tuple[tuple[str, Path], ...] = ()
+
+
+@dataclass(frozen=True)
+class Hit:
+    """A matcher hit on a memory folder; ``name is None`` means a folder-level hit."""
+
+    folder: str
+    name: str | None
+
+
+def _realpath(p: str | Path) -> Path | None:
+    """``os.path.realpath`` as a Path; None for a path the OS rejects (e.g. a null byte)."""
+    try:
+        return Path(os.path.realpath(p))
+    except (OSError, ValueError):
+        return None
+
+
+def memory_folders(projects_root: Path, extra: Path | None, home: Path | None) -> MemoryFolders:
+    """Find the memory folders: every ``<projects_root>/*/memory`` that exists, plus ``extra`` and ``home``.
+
+    ``home`` is included even before it exists, so the write that creates it is seen.
+    A projects root that is missing or unreadable contributes no folders.
+    """
+    written: list[Path] = []
+    try:
+        written = sorted(p for p in projects_root.glob("*/memory") if p.is_dir())
+    except OSError:
+        written = []
+    found: dict[Path, None] = {}
+    spellings: dict[tuple[str, Path], None] = {}
+    r_extra = _realpath(extra) if extra is not None else None
+    r_home = _realpath(home) if home is not None else None
+    for w, r in [(w, _realpath(w)) for w in written] + [(extra, r_extra), (home, r_home)]:
+        if w is None or r is None:
+            continue
+        found[r] = None
+        spellings[(str(w), r)] = None
+        spellings[(str(r), r)] = None
+    return MemoryFolders(r_home, r_extra, tuple(found), tuple(spellings))
+
+
+def tool_input_strings(obj: Any) -> Iterator[str]:
+    """Every string value in a ``tool_use`` input, recursively (dict values and list items)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from tool_input_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from tool_input_strings(v)
+
+
+_GLOB_CHARS = frozenset("*?[")
+# $HOME, ${HOME}, $CLAUDE_CONFIG_DIR, ${CLAUDE_CONFIG_DIR}; the bare forms must end the name.
+_VAR_RE = re.compile(r"\$\{(HOME|CLAUDE_CONFIG_DIR)\}|\$(HOME|CLAUDE_CONFIG_DIR)(?![A-Za-z0-9_])")
+# A leading "~" (alone or before "/"), at the start or after a separator, in raw text.
+_TILDE_RE = re.compile(r"(?:^|(?<=[\s'\"=:;|&(<>]))~(?=/|$|[\s'\"])", re.MULTILINE)
+
+
+def _expand_vars(s: str, env: Mapping[str, str]) -> str:
+    """Expand ``~``, ``$HOME``, ``${HOME}`` and ``$CLAUDE_CONFIG_DIR`` from ``env``; others stay."""
+
+    def var(m: re.Match[str]) -> str:
+        value = env.get(m.group(1) or m.group(2))
+        return value if value else m.group(0)
+
+    s = _VAR_RE.sub(var, s)
+    home = env.get("HOME")
+    return _TILDE_RE.sub(lambda m: home, s) if home else s
+
+
+def _tokens(s: str) -> list[str]:
+    """Shell-like tokens of ``s``: shlex, with operators (``;``, ``>>``, ``&&`` …) split off.
+
+    Raises ValueError when shlex can't parse ``s`` (unbalanced quotes, most heredocs).
+    """
+    lex = shlex.shlex(s, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def _within(r: Path, folder: Path) -> bool:
+    """True if ``r`` is ``folder`` or inside it."""
+    return r == folder or folder in r.parents
+
+
+def _path_hits(r: Path, mf: MemoryFolders, file_level: bool) -> set[Hit]:
+    """Hits for a resolved path: a direct ``*.md`` child is file-level (if allowed), else folder-level."""
+    hits: set[Hit] = set()
+    for folder in mf.all:
+        if file_level and r.parent == folder and r.name.endswith(".md"):
+            hits.add(Hit(str(folder), r.name))
+        elif _within(r, folder):
+            hits.add(Hit(str(folder), None))
+    return hits
+
+
+def _token_hits(tok: str, cwd: Path | None, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Hits for one token, by the rules of spec §3 "Evidence matcher" (steps 2–4)."""
+    t = _expand_vars(tok, env)
+    if not t or "\n" in t or "\x00" in t:
+        return set()
+    if "/" not in t and t not in (".", ".."):
+        # A bare filename: file-level only in the home and extra folders, and only if it exists there.
+        hits = {
+            Hit(str(f), t)
+            for f in (mf.home, mf.extra)
+            if f is not None and t.endswith(".md") and not (_GLOB_CHARS & set(t)) and os.path.isfile(f / t)
+        }
+        # It may still name a folder relative to the cwd (``ls memory``): folder-level only.
+        if cwd is not None and not (_GLOB_CHARS & set(t)):
+            r = _realpath(cwd / t)
+            if r is not None:
+                hits |= {Hit(h.folder, None) for h in _path_hits(r, mf, file_level=False)}
+        return hits
+    glob_at = min((i for i, c in enumerate(t) if c in _GLOB_CHARS), default=None)
+    if glob_at is not None:
+        # A glob counts by the folder its directory part (before the first glob) names.
+        t = t[: t.rfind("/", 0, glob_at) + 1] or "."
+    p = Path(t)
+    if not p.is_absolute():
+        if cwd is None:
+            return set()
+        p = cwd / p
+    r = _realpath(p)
+    if r is None:
+        return set()
+    return _path_hits(r, mf, file_level=glob_at is None)
+
+
+def _folder_pattern(spelling: str) -> re.Pattern[str]:
+    """A folder path as written, not followed by more of a file name (``/memory`` vs ``/memory-old``)."""
+    return re.compile(re.escape(spelling.rstrip("/")) + r"(?![^/\s'\"`;|&()<>,=])")
+
+
+def _substring_hits(s: str, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Folder-level hits for every folder whose path (as written or resolved) appears in ``s``."""
+    text = _expand_vars(s, env)
+    spellings = mf.spellings or tuple((str(f), f) for f in mf.all)
+    return {Hit(str(f), None) for sp, f in spellings if sp and _folder_pattern(sp).search(text)}
+
+
+def _needles(mf: MemoryFolders) -> tuple[str, ...]:
+    """Substrings one of which every string that can hit must contain (a cheap pre-filter)."""
+    names = {f.name for f in mf.all} | {Path(sp).name for sp, _ in mf.spellings}
+    return tuple(sorted({n for n in names if n} | {".md", "~", "$"}))
+
+
+def match_string(s: str, cwd: Path | None, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Every hit in one string from a ``tool_use`` input (spec §3 "Evidence matcher").
+
+    Tokenises with shlex. A token that resolves into a folder hits it (a direct
+    ``*.md`` child file-level); a token that does not, but contains a folder's path,
+    is a folder-level hit (``python -c "open('…')"``). When shlex fails, the whole
+    string gets that substring test. The whole string, when it is one line, is also
+    tried as a single path, so an unquoted ``file_path`` with spaces still names its
+    file. Bare filenames follow ``_token_hits``. Never raises on odd input.
+    """
+    if not s or not any(n in s for n in _needles(mf)):
+        return set()
+    try:
+        tokens = _tokens(s)
+    except ValueError:
+        return _substring_hits(s, mf, env)
+    hits: set[Hit] = set()
+    for tok in tokens:
+        th = _token_hits(tok, cwd, mf, env)
+        hits |= th if th else _substring_hits(tok, mf, env)
+    whole = s.strip()
+    if whole and "\n" not in whole and whole not in tokens:
+        hits |= _token_hits(whole, cwd, mf, env)
+    return hits
+
+
+def record_hits(rec: dict, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Every hit in one transcript record.
+
+    Every string in every ``tool_use`` input of an assistant record, whatever the tool,
+    plus a folder-level hit when the record's ``cwd`` is inside a memory folder (any
+    record type, with or without tool use).
+    """
+    hits: set[Hit] = set()
+    raw_cwd = rec.get("cwd")
+    cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and os.path.isabs(raw_cwd) else None
+    if cwd is not None:
+        r = _realpath(cwd)
+        if r is not None:
+            hits |= _path_hits(r, mf, file_level=False)
+    if rec.get("type") != "assistant":
+        return hits
+    content = _content(rec)
+    if not isinstance(content, list):
+        return hits
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            for s in tool_input_strings(block.get("input")):
+                hits |= match_string(s, cwd, mf, env)
+    return hits
 
 
 def main(
