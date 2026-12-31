@@ -8,6 +8,7 @@ from memory_check import (
     FileEntry,
     Ledger,
     OwedItem,
+    StoredFinding,
     VersionRec,
     decide,
     is_settled,
@@ -147,3 +148,35 @@ def test_record_judged_stores_the_disk_version():
 def test_record_judged_refuses_unreadable_version():
     with pytest.raises(ValueError):
         record_judged(FileEntry(), df("a.md", None), at=1.0, no_excerpt=False, partial=False, findings=[])
+
+
+def test_record_judged_refuses_findings_about_another_version():  # review nit N1
+    e = FileEntry()
+    with pytest.raises(ValueError):
+        record_judged(e, df("a.md", "h1"), at=1.0, no_excerpt=False, partial=False, findings=[finding("k", "h0")])
+    assert e.judged is None and e.findings == []
+
+
+def test_hook_finding_without_judged_is_deliverable_and_file_stays_owed():  # review S4
+    # Task 4.2's "could not be audited" finding is stored with no judged record.
+    hook = StoredFinding(key="na", hash="h2", source="hook", body={"file": "a.md", "category": "not-audited"},
+                         delivery="pending", owner_session="s1", owner_agent="main", raised_at=1.0)
+    led = Ledger("/m", {"a.md": FileEntry(findings=[hook], fails=3, fails_hash="h2")})
+    d = decide(dinput(view("touched", [df("a.md", "h2")], led)))
+    assert d.deliverable == [("/m", "a.md", "na")]
+    assert [(o.name, o.hash) for o in d.owed] == [("a.md", "h2")] and d.stale_findings == []
+
+
+def test_hook_finding_without_judged_goes_stale_when_file_moves():  # review S4
+    hook = StoredFinding(key="na", hash="h2", source="hook", body={}, delivery="pending",
+                         owner_session="s1", owner_agent="main", raised_at=1.0)
+    led = Ledger("/m", {"a.md": FileEntry(findings=[hook], fails=3, fails_hash="h2")})
+    d = decide(dinput(view("touched", [df("a.md", "h3")], led)))
+    assert d.deliverable == [] and d.stale_findings == [("/m", "a.md", "na")]
+
+
+@pytest.mark.parametrize("role", ["home", "stat"])
+def test_unreadable_file_in_untouched_folder_is_skipped(role):  # review nit N11
+    led = ledger_with("a.md", "judged", "h1", findings=[finding("k1", "h1")])
+    d = decide(dinput(view(role, [df("a.md", None)], led)))
+    assert d == Decision()

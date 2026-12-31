@@ -1435,7 +1435,15 @@ class OwedItem:
 
 @dataclass
 class Decision:
-    """What one check must do, computed by ``decide`` without side effects."""
+    """What one check must do, computed by ``decide`` without side effects.
+
+    The caller applies it under the ledger lock. Contract for ``stale_findings``: each
+    one is a finding whose version is no longer on disk, and the caller drops it. If the
+    dropped finding was undelivered (``pending`` or ``unresolved``) and the entry's
+    ``judged`` records that finding's hash, the caller also clears ``judged``. Otherwise
+    a revert to that hash would be settled with its finding gone, never shown (I2). The
+    re-audit this causes on a revert is the one I3 allows. (Review of PR 1, S3.)
+    """
 
     owed: list[OwedItem] = field(default_factory=list)
     claimed_elsewhere: list[OwedItem] = field(default_factory=list)
@@ -1447,15 +1455,21 @@ class Decision:
     baseline_new: list[tuple[str, str, VersionRec]] = field(default_factory=list)
     # (folder, name, finding key)
     deliverable: list[tuple[str, str, str]] = field(default_factory=list)
+    # (folder, name, finding key); see the class docstring for what the caller must do.
     stale_findings: list[tuple[str, str, str]] = field(default_factory=list)
 
     @property
     def is_noop(self) -> bool:
         """True when there is nothing to record, audit, log or deliver.
 
-        Items claimed elsewhere don't count: another check owns them. Deferred items
-        don't count either; until Task 3.4 adds deferral, ``decide`` never produces any,
-        and that task adds the rule that a deferral not yet logged at its hash does count.
+        Items in ``claimed_elsewhere`` don't count: another check holds them. That makes
+        ``is_noop`` alone the wrong exit test once claims exist. A Stop whose only work
+        is a file under another process's claim must still poll that claim and take the
+        file over when the holder dies or its claim expires (spec §3 step 5, §8 case 5).
+
+        Deferred items don't count either. Until Task 3.4 adds deferral, ``decide``
+        never produces any; that task adds the rule that a deferral not yet logged at
+        its hash does count.
         """
         return not (
             self.owed or self.unclaimed or self.gone or self.unreadable
@@ -1473,9 +1487,17 @@ def is_settled(entry: FileEntry, disk: DiskFile) -> bool:
 def record_judged(
     entry: FileEntry, disk: DiskFile, at: float, no_excerpt: bool, partial: bool, findings: list[StoredFinding]
 ) -> None:
-    """Record ``disk`` as judged with ``findings`` (replacing the old ones); reset the fail count."""
+    """Record ``disk`` as judged with ``findings`` (replacing the old ones); reset the fail count.
+
+    Every finding must be about this version (``f.hash == disk.hash``). ``decide`` tests
+    deliverability by the finding's own hash, and that equals the spec's "file still
+    hashes to ``judged``" only while this holds.
+    """
     if disk.hash is None:
         raise ValueError(f"cannot record an unreadable version of {disk.name} as judged")
+    wrong = [f.key for f in findings if f.hash != disk.hash]
+    if wrong:
+        raise ValueError(f"findings {wrong} are not about version {hash8(disk.hash)} of {disk.name}")
     entry.judged = JudgedRec(
         hash=disk.hash, mtime=disk.mtime, size=disk.size, at=at, no_excerpt=no_excerpt, partial=partial
     )
