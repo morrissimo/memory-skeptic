@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -951,6 +951,8 @@ def install_terminate_handler() -> None:
 # ---- state ----
 
 LEDGER_SCHEMA = 1
+# Process ids are positive and fit in a C int (pid_t); os.kill overflows at 2**31.
+PID_LIMIT = 2**31
 
 
 class CorruptState(ValueError):
@@ -1139,12 +1141,33 @@ class Claim(_Json):
 
     @classmethod
     def from_json(cls, d: dict) -> Self:
-        """Build from JSON data; raise CorruptState on a wrong shape."""
+        """Build from JSON data; raise CorruptState on a wrong shape or an impossible pid.
+
+        A pid must be in ``1 .. 2**31 - 1``: anything else cannot name one process, and
+        ``os.kill`` would reject it (0 and negatives address process groups; ≥ 2**31
+        overflows).
+        """
         d = _need_dict(d, cls.__name__)
+        pid = _field(d, "pid", "int")
+        if not 0 < pid < PID_LIMIT:
+            raise CorruptState(f"pid: {pid} is not a process id")
         return cls(
-            _field(d, "hash", "str"), _field(d, "nonce", "str"), _field(d, "pid", "int"),
+            _field(d, "hash", "str"), _field(d, "nonce", "str"), pid,
             _field(d, "session", "str"), _field(d, "agent", "str"), _field(d, "expires", "float"),
         )
+
+
+def _claim_or_none(d: dict) -> Claim | None:
+    """Read ``d["claim"]``; a corrupt claim is treated as no claim.
+
+    A claim only guards one in-flight audit. Dropping a damaged one costs at most a
+    repeated audit (the nonce guard keeps the commit single), whereas rejecting the
+    whole ledger would quarantine it and re-baseline the folder.
+    """
+    try:
+        return _optional(d, "claim", Claim)
+    except CorruptState:
+        return None
 
 
 @dataclass
@@ -1171,7 +1194,7 @@ class FileEntry(_Json):
             exempt=_optional(d, "exempt", ExemptRec),
             judged=_optional(d, "judged", JudgedRec),
             findings=_list_of(d, "findings", StoredFinding),
-            claim=_optional(d, "claim", Claim),
+            claim=_claim_or_none(d),
             evidence=_list_of(d, "evidence", Ev),
             fails=_field(d, "fails", "int", 0),
             fails_hash=_field(d, "fails_hash", "str?", None),
@@ -1279,16 +1302,19 @@ def load_state(path: Path) -> dict | None:
 
 
 def _private_dir(d: Path) -> None:
-    """Create ``d`` (and parents) if needed and make ``d`` itself owner-only.
+    """Create ``d`` (and parents) if needed and take group and other access off ``d``.
 
     ``mkdir(mode=…)`` sets the mode of a new leaf only, so a state folder that already
-    exists (e.g. created by v0.3.0) is tightened here too. Best effort: a folder this user
-    does not own keeps its mode.
+    exists (e.g. created by v0.3.0) is tightened here too: ``0o755`` becomes ``0o700``.
+    Only group/other bits are removed; owner bits are never added, so a folder the user
+    made read-only on purpose (``0o500``) stays read-only and writes to it fail (G3:
+    callers log and exit 0). Best effort: a folder this user does not own keeps its mode.
     """
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        if d.stat().st_mode & 0o777 != 0o700:
-            os.chmod(d, 0o700)
+        mode = d.stat().st_mode & 0o777
+        if mode & 0o077:
+            os.chmod(d, mode & ~0o077)
     except OSError:
         pass
 
@@ -1585,10 +1611,12 @@ def _pid_exists(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
     except PermissionError:
         return True
+    except ProcessLookupError:
+        return False
+    except (OverflowError, ValueError):
+        return False  # not a pid this OS can have (e.g. ≥ 2**31 from a damaged ledger)
     return True
 
 
@@ -1611,6 +1639,13 @@ class LockNesting(RuntimeError):
     """A thread asked for a short lock while already holding one (forbidden: I4)."""
 
 
+class LockHeldAtCheckpoint(AssertionError):
+    """A checkpoint was reached while holding a short lock (forbidden: I4).
+
+    Raised explicitly, not by ``assert``, so the check survives ``python -O``.
+    """
+
+
 # Which short lock, if any, the current thread holds. Per thread so that the
 # deterministic scheduler's threads each count as a separate process.
 _held = threading.local()
@@ -1628,7 +1663,8 @@ def _checkpoint(name: str) -> None:
     so call sites must look it up at call time (``_checkpoint(...)`` inside this module
     does; never bind it to a local name).
     """
-    assert not _lock_held(), f"lock held at checkpoint {name}"
+    if _lock_held():
+        raise LockHeldAtCheckpoint(f"lock held at checkpoint {name}")
 
 
 @contextmanager
@@ -1639,6 +1675,10 @@ def short_lock(path: Path, rt: Runtime, wait: float = SHORT_LOCK_WAIT) -> Iterat
     after ``wait``. Raises ``LockNesting`` if this thread already holds a short lock: no
     check ever holds two (spec §3 State, I4). Without ``fcntl`` nothing is locked, as
     with ``session_lock``; the nesting rule still applies.
+
+    Also raises ``OSError`` when the lock file can't be created or opened (full disk,
+    read-only state folder). Callers must catch ``OSError`` and ``LockBusy`` and turn
+    them into "log, exit 0" (G3); neither leaves a lock held.
     """
     if _lock_held():
         raise LockNesting(f"{path.name} requested while holding {_held.path.name}")
@@ -1664,7 +1704,10 @@ def short_lock(path: Path, rt: Runtime, wait: float = SHORT_LOCK_WAIT) -> Iterat
                 rt.sleep(min(LOCK_POLL, deadline - now))
         _held.path = path
         try:
-            os.utime(fd)  # marks the lock as in use, for whatever prunes old lock files
+            try:
+                os.utime(fd)  # marks the lock as in use, for whatever prunes old lock files
+            except OSError:
+                pass  # advisory only; the lock is already ours
             yield
         finally:
             _held.path = None
@@ -1678,7 +1721,9 @@ def update_ledger[T](state_dir: Path, folder: Path, fn: Callable[[Ledger], T], r
 
     A missing ledger starts as ``Ledger(str(folder), {})``. If ``fn`` raises, nothing
     is saved. A corrupt ledger raises ``CorruptState`` before ``fn`` runs; the caller
-    decides whether to quarantine it.
+    decides whether to quarantine it. Like ``short_lock``, it raises ``LockBusy`` and
+    ``OSError`` (lock or save failed; the old ledger is left intact), which callers must
+    catch and turn into "log, exit 0" (G3).
     """
     path = ledger_path(state_dir, folder)
     with short_lock(lock_for(path), rt):
@@ -1694,7 +1739,9 @@ def update_session[T](
 ) -> T:
     """Read-modify-write one (session, agent) record under its lock; return ``fn``'s result.
 
-    A missing record starts empty. If ``fn`` raises, nothing is saved.
+    A missing record starts empty. If ``fn`` raises, nothing is saved. Raises
+    ``CorruptState``, ``LockBusy`` and ``OSError`` as ``update_ledger`` does; callers
+    must catch them (G3).
     """
     path = session_path(state_dir, session_id, agent_id)
     with short_lock(lock_for(path), rt):
@@ -1727,7 +1774,7 @@ class Holder:
 
 def claim_live(c: Claim, now: float, pid_exists: Callable[[int], bool]) -> bool:
     """A claim is live while its holder's pid exists and ``now`` is before expiry + ε."""
-    return pid_exists(c.pid) and now < c.expires + EPSILON
+    return now < c.expires + EPSILON and pid_exists(c.pid)  # expiry first: no syscall
 
 
 def place_claim(
@@ -1748,7 +1795,12 @@ def place_claim(
     re-claiming never extends a claim's life. "Same process" is the same pid on a claim
     that is still within its expiry: a same-pid claim past it belongs to an earlier
     process whose pid was reused, and inheriting its expiry would make the new claim
-    dead on arrival.
+    dead on arrival. A pid reused *inside* the window inherits the old, shorter expiry;
+    the claim can then be taken over early, which costs one repeated audit and nothing
+    else (the nonce guard keeps the commit single).
+
+    ``h`` must be the hash read under the same ledger lock (see ``claim_fresh``): a
+    stale ``h`` would replace a live claim on the current version.
     """
     old = entry.claim
     if old is not None and old.pid != holder.pid and old.hash == h and claim_live(old, now, pid_exists):
@@ -1788,6 +1840,88 @@ def commit_judged(
     record_judged(entry, disk, at, no_excerpt, partial, findings)
     entry.claim = None
     return True
+
+
+ClaimStatus = Literal["claimed", "settled", "claimed_elsewhere", "unreadable", "gone"]
+
+
+@dataclass(frozen=True)
+class ClaimOutcome:
+    """What ``claim_fresh`` did with one file.
+
+    - ``claimed``: ``claim`` is this check's new claim on ``disk.hash``; audit it.
+    - ``settled``: the version on disk is already settled; nothing to do.
+    - ``claimed_elsewhere``: a live claim by another process covers ``disk.hash``; poll
+      it (spec §3 step 5) rather than dropping the file.
+    - ``unreadable``: the file exists but could not be hashed (``fails`` handling).
+    - ``gone``: the file no longer exists.
+
+    ``disk`` is the version hashed under the lock (``hash is None`` when unreadable or
+    gone).
+    """
+
+    status: ClaimStatus
+    disk: DiskFile
+    claim: Claim | None = None
+
+
+def claim_fresh(
+    led: Ledger,
+    folder: Path,
+    name: str,
+    holder: Holder,
+    now: float,
+    pid_exists: Callable[[int], bool],
+    settled: Callable[[FileEntry, DiskFile], bool] = is_settled,
+) -> ClaimOutcome:
+    """Claim the version of ``folder/name`` that is on disk now. Call under the ledger lock.
+
+    Meant to run inside an ``update_ledger`` function (spec §3 step 2). The lock-free
+    pass only says which files may be owed; by the time the lock is held the file may
+    have changed, or another check may have judged or claimed it. So this re-hashes the
+    file (always reading it: memory files are small), re-tests ``settled`` against the
+    freshly loaded entry, and only then calls ``place_claim`` with the fresh hash.
+    Claiming a stale hash would replace a live claim on the current version (review of
+    PR 2, S1); skipping the re-test would audit a version twice (I3).
+
+    ``settled`` defaults to ``is_settled``; the orchestrator passes one that also
+    applies the binding rule (Task 3.3). Pure apart from reading the file and mutating
+    ``led``; no entry is created unless a claim is placed.
+    """
+    path = folder / name
+    disk = file_version(path)
+    if disk.hash is None:
+        return ClaimOutcome("unreadable" if os.path.lexists(path) else "gone", disk)
+    entry = led.files.get(name)
+    if entry is not None and settled(entry, disk):
+        return ClaimOutcome("settled", disk)
+    entry = led.files.setdefault(name, FileEntry())
+    claim = place_claim(entry, disk.hash, holder, now, pid_exists)
+    if claim is None:
+        return ClaimOutcome("claimed_elsewhere", disk)
+    return ClaimOutcome("claimed", disk, claim)
+
+
+def claim_owed(
+    state_dir: Path,
+    folder: Path,
+    names: Iterable[str],
+    holder: Holder,
+    rt: Runtime,
+    settled: Callable[[FileEntry, DiskFile], bool] = is_settled,
+) -> dict[str, ClaimOutcome]:
+    """``claim_fresh`` for each of ``names`` in one ledger lock hold; outcomes by name.
+
+    A convenience for callers that have nothing else to record in that hold. Raises
+    what ``update_ledger`` raises (``CorruptState``, ``LockBusy``, ``OSError``).
+    """
+    wanted = list(names)
+
+    def fn(led: Ledger) -> dict[str, ClaimOutcome]:
+        now = rt.wall()
+        return {n: claim_fresh(led, folder, n, holder, now, rt.pid_exists, settled) for n in wanted}
+
+    return update_ledger(state_dir, folder, fn, rt)
 
 
 def main(

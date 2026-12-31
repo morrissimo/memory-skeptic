@@ -1,7 +1,9 @@
 """Ledger engine, Task 2.1: short locks, read-modify-write helpers, runtime, checkpoints."""
 
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,6 +20,7 @@ from memory_check import (
     LockNesting,
     Runtime,
     SessionRec,
+    Terminated,
     _lock_held,
     _pid_exists,
     ledger_path,
@@ -190,3 +193,76 @@ def test_runtime_defaults_are_real():
     r = Runtime()
     assert r.pid == os.getpid() and r.pid_exists(os.getpid())
     assert abs(r.wall() - time.time()) < 5
+
+
+@pytest.mark.parametrize("pid", [2**31, 2**64])
+def test_pid_exists_out_of_range_is_false(pid):  # review of PR 2, S3
+    assert not _pid_exists(pid)
+
+
+def test_utime_failure_does_not_abort_the_hold(tmp_path, rt, monkeypatch):  # review of PR 2, N4
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError("utime")
+
+    monkeypatch.setattr(memory_check.os, "utime", refuse)
+    assert update_ledger(tmp_path, Path("/m"), lambda l: 3, rt) == 3
+    assert not _lock_held()
+
+
+def test_checkpoint_check_survives_python_O(tmp_path):  # review of PR 2, N10
+    hooks = Path(memory_check.__file__).parent
+    code = (
+        "import memory_check as m, pathlib, sys\n"
+        "with m.short_lock(pathlib.Path(sys.argv[1]), m.Runtime()):\n"
+        "    try:\n"
+        "        m._checkpoint('x')\n"
+        "    except m.LockHeldAtCheckpoint:\n"
+        "        print('raised')\n"
+    )
+    r = subprocess.run([sys.executable, "-O", "-c", code, str(tmp_path / "a.lock")], capture_output=True,
+                       text=True, env={**os.environ, "PYTHONPATH": str(hooks)}, timeout=60)
+    assert r.stdout.strip() == "raised", r.stderr
+
+
+def test_terminated_inside_update_saves_nothing_and_releases(tmp_path, rt):  # review of PR 2, N3
+    update_ledger(tmp_path, Path("/m"), lambda l: l.files.setdefault("a.md", FileEntry()), rt)
+
+    def killed(l: Ledger) -> None:
+        l.files.clear()
+        raise Terminated(signal.SIGTERM)
+
+    with pytest.raises(Terminated):
+        update_ledger(tmp_path, Path("/m"), killed, rt)
+    assert not _lock_held()
+    assert "a.md" in Ledger.from_json(load_state(ledger_path(tmp_path, Path("/m")))).files
+    assert update_ledger(tmp_path, Path("/m"), lambda l: "again", rt) == "again"
+
+
+not_root = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+
+
+@not_root
+def test_read_only_state_folder_stays_read_only(tmp_path, rt):  # review of PR 2, S4
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(0o500)
+    try:
+        with pytest.raises(OSError):
+            update_ledger(state, Path("/m"), lambda l: l.files.setdefault("a.md", FileEntry()), rt)
+        assert state.stat().st_mode & 0o777 == 0o500
+        assert list(state.iterdir()) == [] and not _lock_held()
+    finally:
+        state.chmod(0o700)
+
+
+def test_group_and_other_bits_removed_owner_bits_untouched(tmp_path, rt):  # review of PR 2, S4
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    a.chmod(0o755)
+    b.mkdir()
+    b.chmod(0o777)
+    with short_lock(a / "x.lock", rt):
+        pass
+    with short_lock(b / "x.lock", rt):
+        pass
+    assert (a.stat().st_mode & 0o777, b.stat().st_mode & 0o777) == (0o700, 0o700)
