@@ -8,6 +8,7 @@ under the deterministic scheduler and in a killable subprocess. Every pause poin
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,31 @@ def hold_claim(args: dict[str, Any]) -> str:
     ``timeout`` (seconds until the claim expires; default 120). Uses the real runtime,
     so the claim carries this process's real pid.
     """
-    rt = Runtime()
-    holder = Holder(rt.pid, args.get("session", "s1"), "main", rt.wall() + float(args.get("timeout", 120.0)))
+    rt, holder = _real_holder(args)
     return hold_claim_with(Path(args["state_dir"]), Path(args["folder"]), args["name"], holder, rt)
+
+
+def claim_commit(args: dict[str, Any]) -> str:
+    """Subprocess entry for ``claim_then_commit``; ``args`` as for ``hold_claim``, plus ``verdict``."""
+    rt, holder = _real_holder(args)
+    return claim_then_commit(
+        Path(args["state_dir"]), Path(args["folder"]), args["name"], holder, rt, args.get("verdict", "clean")
+    )
+
+
+def checkpoints(args: dict[str, Any]) -> list[str]:
+    """Harness self-test target: hit ``args["names"]`` in order, then optionally block.
+
+    ``block`` (seconds) sleeps with no checkpoint, to stand in for a stuck process.
+    """
+    for name in args["names"]:
+        memory_check._checkpoint(name)
+    if args.get("block"):
+        time.sleep(float(args["block"]))
+    return list(args["names"])
+
+
+def _real_holder(args: dict[str, Any]) -> tuple[Runtime, Holder]:
+    """The real runtime and a Holder for this process, expiring ``args["timeout"]`` (120) s from now."""
+    rt = Runtime()
+    return rt, Holder(rt.pid, args.get("session", "s1"), "main", rt.wall() + float(args.get("timeout", 120.0)))
