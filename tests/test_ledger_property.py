@@ -13,6 +13,7 @@ import pytest
 from ledger_sim import (
     EVENT_KINDS,
     DecideDriver,
+    HookDriver,
     KeepJudgedOnStaleDriver,
     NeverJudgeDriver,
     NoEvidenceDriver,
@@ -36,6 +37,42 @@ PR3_DECIDE_KINDS = PR1_KINDS + ["ledger_loss"]
 def test_decide_driver_keeps_invariants(seed, tmp_path):
     violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR1_KINDS)
     assert violations == [], f"seed {seed}: {violations}"
+
+
+HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete", "rename", "stop", "second_session",
+              "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
+HOOK_SEEDS = range(int(os.environ.get("MC_HOOK_PROPERTY_SEEDS", "100")))
+
+
+@pytest.mark.parametrize("seed", HOOK_SEEDS)
+def test_hook_driver_keeps_invariants(seed, tmp_path):  # Task 3.7
+    violations = run_seed(seed, HookDriver(tmp_path), kinds=HOOK_KINDS, first_sight=seed % 3 == 0)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+def test_hook_driver_exercises_overlap_and_judges(tmp_path):
+    # Not vacuous: across a few seeds Stops overlap, runners fail, and versions get judged.
+    calls = overlaps = 0
+    events: list[str] = []
+    log: list[str] = []
+    for s in range(10):
+        d = HookDriver(tmp_path / str(s))
+        assert run_seed(s, d, kinds=HOOK_KINDS, first_sight=s % 3 == 0) == []
+        calls += d.calls
+        events += d.trace
+        log += d.log_seen
+        overlaps += d.max_in_flight > 1
+    assert calls > 20 and overlaps >= 3
+    assert any(e.startswith("runner_fail s") for e in events)
+    for prefix in ("deferred:", "unclaimed:", "owed:", "stored:", "error:ScriptedFailure"):
+        assert any(line.startswith(prefix) for line in log), prefix
+
+
+def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
+    import memory_check
+    monkeypatch.setattr(memory_check, "commit_judged", lambda *a, **k: False)
+    caught = [s for s in range(5) if run_seed(s, HookDriver(tmp_path / str(s)), kinds=HOOK_KINDS)]
+    assert len(caught) == 5
 
 
 @pytest.mark.parametrize("seed", SEEDS)
