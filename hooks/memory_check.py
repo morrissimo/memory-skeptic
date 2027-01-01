@@ -3536,12 +3536,15 @@ def _audit_batch(
     _checkpoint("after_runner")
     haiku = parse_findings(reply) if failure is None else None
     if haiku is None:
+        # Step 4a: never judged on a failed call or an unusable reply.
         out.failed_calls += 1
-        for it, disk, _, _ in shown:  # never judged on a failed call (interim until Task 4.2)
+        if len(shown) > 1:
+            for it, *_ in reversed(shown):  # retry its files one at a time
+                queue.appendleft([it])
+        else:
+            it, disk, _, _ = shown[0]
             line = f"fail:{hash8(disk.hash or '')}:{failure}" if failure else f"unparseable:{hash8(disk.hash or '')}"
-            _release(ctx, st, [(it.folder, it.name)])
-            _log(ctx, line)
-            st.owed_left += 1
+            _record_failure(ctx, (it.folder, it.name), disk, line)
         return False
     assigned = _match_findings(haiku, paths)
     by_folder: dict[str, list[_Row]] = {}
@@ -3716,6 +3719,46 @@ def _unreadable_mid_check(ctx: CheckContext, key: tuple[str, str]) -> None:
 
     _ledger_hold(ctx, key[0], fn, lambda: None)
     _log(ctx, f"unreadable:{key[0]}/{key[1]}")
+
+
+def _record_failure(ctx: CheckContext, key: tuple[str, str], disk: DiskFile, line: str) -> None:
+    """Step 4a for one file: the runner failed or its reply was unusable. Never ``judged``.
+
+    ``fails += 1`` for this version (the count restarts on another hash), the claim is
+    released and ``line`` logged. At ``FAILS_TO_REPORT`` the hook stores one "could not be
+    audited" finding for the version, once.
+    """
+    st = ctx.state
+    c = st.claims.pop(key)
+    h = disk.hash or ""
+    at = ctx.rt.wall()
+
+    def fn(led: Ledger) -> StoredFinding | None:
+        """Count the failure, release the claim, maybe add the finding."""
+        e = led.files.get(key[1])
+        if e is None:
+            return None
+        release_claim(e, c.nonce)
+        if e.fails_hash != h:
+            e.fails, e.fails_hash = 0, h
+        e.fails += 1
+        if e.fails < FAILS_TO_REPORT or any(
+            f.hash == h and f.source == "hook" and f.body.get("category") == "not-audited" for f in e.findings
+        ):
+            return None
+        f = _hook_finding(ctx, h, {
+            "file": str(Path(key[0]) / key[1]), "category": "not-audited",
+            "problem": NOT_AUDITED_PROBLEM.format(n=e.fails), "suggestion": NOT_AUDITED_SUGGESTION,
+        }, at)
+        if f is not None:
+            e.findings.append(f)
+        return f
+
+    added = _ledger_hold(ctx, key[0], fn, lambda: None)
+    _log(ctx, line)
+    st.owed_left += 1
+    if added is not None:
+        st.committed.append((key[0], key[1], added.key))
 
 
 def main(

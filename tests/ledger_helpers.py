@@ -264,6 +264,7 @@ class ScriptedRunner:
         self.exc: BaseException | None = None
         self.raw: str | None = None
         self.hook: Callable[[], None] | None = None
+        self.unusable: set[str] = set()
 
     @property
     def calls(self) -> int:
@@ -286,6 +287,10 @@ class ScriptedRunner:
         """Make every later call raise ``exc`` (a RuntimeError by default)."""
         self.exc = exc if exc is not None else RuntimeError("claude died")
 
+    def unusable_for(self, name: str) -> None:
+        """Reply with unusable text whenever a file named ``name`` is in the call."""
+        self.unusable.add(name)
+
     def __call__(self, prompt: str, cwd: Path, timeout: float) -> str:
         """Record the call, then reply (or raise) as scripted."""
         self.prompts.append(prompt)
@@ -296,7 +301,9 @@ class ScriptedRunner:
             raise self.exc
         if self.raw is not None:
             return self.raw
-        found = [{**f, "file": path} for path in prompt_files(prompt) for f in self.issues.get(Path(path).name, [])]
+        if any(Path(p).name in self.unusable for p in prompt_files(prompt)):
+            return "Sorry, I could not do that."
+        found =[{**f, "file": path} for path in prompt_files(prompt) for f in self.issues.get(Path(path).name, [])]
         return json.dumps({"issues": found})
 
 
