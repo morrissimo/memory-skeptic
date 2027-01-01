@@ -39,8 +39,10 @@ def test_decide_driver_keeps_invariants(seed, tmp_path):
     assert violations == [], f"seed {seed}: {violations}"
 
 
-HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete", "rename", "stop", "second_session",
-              "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
+PR3_HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete", "rename", "stop",
+                  "second_session", "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
+# PR 4: signals, and prompts that do or do not reset the wake count.
+HOOK_KINDS = PR3_HOOK_KINDS + ["sigterm", "sigkill", "prompt_human", "prompt_coordinator", "notification"]
 HOOK_SEEDS = range(int(os.environ.get("MC_HOOK_PROPERTY_SEEDS", "100")))
 # Writes with record→write gaps racing first sight and ledger loss (review B1/S5).
 HOOK_FIRST_SIGHT_KINDS = ["write_tool", "write_bash", "ledger_loss", "stop", "step", "runner_return"]
@@ -75,6 +77,10 @@ def test_hook_driver_exercises_overlap_and_judges(tmp_path):
         overlaps += d.max_in_flight > 1
     assert calls > 20 and overlaps >= 3
     assert any(e.startswith("runner_fail s") for e in events)
+    # PR 4: signals land on live checks, and prompts of both resetting kinds occur.
+    for prefix in ("sigterm s", "sigkill s", "prompt_human", "prompt_coordinator", "notification"):
+        assert any(e.startswith(prefix) for e in events), prefix
+    assert "killed:SIGTERM" in log
     # (PR 4: no "owed:" here any more; the batch loop and polling finish the work in one Stop.)
     for prefix in ("deferred:", "unclaimed:", "issues:"):
         assert any(line.startswith(prefix) for line in log), prefix
@@ -84,8 +90,41 @@ def test_hook_driver_exercises_overlap_and_judges(tmp_path):
 def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
     import memory_check
     monkeypatch.setattr(memory_check, "commit_judged", lambda *a, **k: False)
-    caught = [s for s in range(5) if run_seed(s, HookDriver(tmp_path / str(s)), kinds=HOOK_KINDS)]
+    caught = [s for s in range(5) if run_seed(s, HookDriver(tmp_path / str(s)), kinds=PR3_HOOK_KINDS)]
     assert len(caught) == 5
+
+
+def _caught(tmp_path: Path, prefix: str, seeds: range, kinds: list[str] = HOOK_KINDS) -> list[int]:
+    """Seeds whose run reports a violation starting with ``prefix``."""
+    return [s for s in seeds
+            if any(v.startswith(prefix) for v in run_seed(s, HookDriver(tmp_path / str(s)), kinds=kinds))]
+
+
+def test_oracle_i2_catches_findings_left_issued_but_never_shown(tmp_path, monkeypatch):
+    # Delivery fails after marking findings issued, and the cleanup does not revert them.
+    # (A SIGTERM landing exactly at "issued" is rare in random walks; test_ledger_kill
+    # covers that boundary directly.)
+    import memory_check
+
+    def broken(*a, **k):
+        raise RuntimeError("cannot format")
+
+    monkeypatch.setattr(memory_check, "_revert_issued", lambda *a, **k: None)
+    monkeypatch.setattr(memory_check, "format_wake", broken)
+    assert _caught(tmp_path, "I2 ", range(10))
+
+
+def test_oracle_g5_catches_resets_nobody_asked_for(tmp_path, monkeypatch):
+    import memory_check
+    monkeypatch.setattr(memory_check, "is_wake_reset", lambda rec: rec.get("type") in ("user", "assistant"))
+    assert _caught(tmp_path, "G5 ", range(10))
+
+
+def test_oracle_g10_catches_a_check_with_no_outcome(tmp_path, monkeypatch):
+    import memory_check
+    real = memory_check._log
+    monkeypatch.setattr(memory_check, "_log", lambda ctx, outcome: None if outcome == "clean" else real(ctx, outcome))
+    assert _caught(tmp_path, "G10 ", range(10))
 
 
 @pytest.mark.parametrize("seed", SEEDS)

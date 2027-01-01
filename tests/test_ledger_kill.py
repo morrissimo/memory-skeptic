@@ -4,6 +4,7 @@ Each target runs as a subprocess; its checkpoints appear as marker files, so the
 knows exactly where the process is before it sends a signal. No sleeps decide the order.
 """
 
+import hashlib
 import json
 import os
 import signal
@@ -12,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from memory_check import FileEntry, Ledger, _pid_exists, claim_live, ledger_path, load_state
+import memory_check
+from ledger_helpers import ew, fake_rt, hold_flock, iso_ts  # noqa: F401 - fixtures
+from memory_check import FileEntry, Ledger, Terminated, _pid_exists, claim_live, ledger_path, load_state
 from proc_harness import HookProc
 
 
@@ -157,3 +160,243 @@ def test_close_kills_the_targets_children(tmp_path, env):  # review of PR 2, N9 
     while _pid_exists(child) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert not _pid_exists(child)
+
+
+
+# ---- Task 4.4: termination, in process ----
+
+
+def test_terminated_inside_a_ledger_hold_saves_nothing_and_releases_the_lock(tmp_path, fake_rt):
+    state, folder = tmp_path / "state", tmp_path / "mem"
+    memory_check.update_ledger(state, folder, lambda led: led.files.setdefault("a.md", FileEntry()), fake_rt)
+
+    def dies(led):
+        led.files["a.md"].fails = 7
+        raise Terminated(signal.SIGTERM)
+
+    with pytest.raises(Terminated):
+        memory_check.update_ledger(state, folder, dies, fake_rt)
+    assert entry(tmp_path, folder).fails == 0 and not memory_check._lock_held()
+    fd = hold_flock(memory_check.lock_for(ledger_path(state, folder)))  # free: no wait
+    os.close(fd)
+
+
+def test_terminated_inside_a_session_hold_saves_nothing_and_releases_the_lock(tmp_path, fake_rt):
+    state = tmp_path / "state"
+    memory_check.update_session(state, "s1", None, lambda r: setattr(r, "wakes", 1), fake_rt)
+
+    def dies(rec):
+        rec.wakes = 4
+        raise Terminated(signal.SIGTERM)
+
+    with pytest.raises(Terminated):
+        memory_check.update_session(state, "s1", None, dies, fake_rt)
+    path = memory_check.session_path(state, "s1", None)
+    assert memory_check.SessionRec.from_json(load_state(path)).wakes == 1 and not memory_check._lock_held()
+    os.close(hold_flock(memory_check.lock_for(path)))
+
+
+def sigterm_at(monkeypatch, at: str) -> None:
+    """Make the next check receive SIGTERM at checkpoint ``at`` (once)."""
+    real = memory_check._checkpoint
+    fired: list[str] = []
+
+    def cp(name):
+        real(name)
+        if name == at and not fired:
+            fired.append(name)
+            raise Terminated(signal.SIGTERM)
+
+    monkeypatch.setattr(memory_check, "_checkpoint", cp)
+
+
+def test_sigterm_after_issued_before_reason_reverts_and_returns_wake_in_process(ew, monkeypatch):  # case 10
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    sigterm_at(monkeypatch, "issued")
+    r = ew.stop("s1")
+    assert (r.code, r.err) == (0, "") and ew.log()[-1] == "killed:SIGTERM"
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "pending" and f.id is None and ew.session("s1").wakes == 0
+    assert ew.entry("a.md").claim is None
+    monkeypatch.undo()
+    r2 = ew.stop("s1")
+    assert r2.code == 2 and ew.entry("a.md").findings[0].delivery == "issued" and ew.session("s1").wakes == 1
+
+
+def test_error_after_wake_taken_gives_it_back(ew, monkeypatch):  # G3 path shares the cleanup
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    real = memory_check._checkpoint
+
+    def cp(name):
+        real(name)
+        if name == "wake_counted":
+            raise OSError("disk full")
+
+    monkeypatch.setattr(memory_check, "_checkpoint", cp)
+    assert ew.stop("s1").code == 0 and ew.log()[-1] == "error:OSError"
+    assert ew.session("s1").wakes == 0 and ew.entry("a.md").findings[0].delivery == "pending"
+
+
+def test_cleanup_waits_at_most_cleanup_lock_wait(ew, monkeypatch):  # review of PR 2
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    real = memory_check._checkpoint
+    held: list[int] = []
+
+    def cp(name):
+        real(name)
+        if name == "issued" and not held:
+            held.append(hold_flock(memory_check.lock_for(ledger_path(ew.state, ew.mem))))
+            raise Terminated(signal.SIGTERM)
+
+    monkeypatch.setattr(memory_check, "_checkpoint", cp)
+    before = ew.rt.slept
+    try:
+        assert ew.stop("s1").code == 0
+    finally:
+        os.close(held[0])
+    # The ledger lock is busy: the revert gives up after CLEANUP_LOCK_WAIT, not 5 s; the
+    # session lock is free, so the wake is still given back.
+    assert ew.rt.slept - before <= memory_check.CLEANUP_LOCK_WAIT + 0.5
+    assert ew.session("s1").wakes == 0 and ew.log()[-1] == "killed:SIGTERM"
+    assert ew.entry("a.md").findings[0].delivery == "issued"  # left issued: hole 2, best effort
+
+
+# ---- Task 4.4: the whole hook as a subprocess, with a fake `claude` ----
+
+BOUNDARIES = ["scanned", "ledger_recorded", "session_recorded", "before_runner", "after_runner", "committed",
+              "wake_counted", "issued"]
+FAKE_REPLY = '{"issues":[{"file":"a.md","category":"overclaim","problem":"p"}]}'
+
+
+class HookWorld:
+    """A project with a memory folder, a transcript in which s1 wrote a.md, a fake
+    ``claude`` on PATH that always reports one finding on a.md, and the engine switch."""
+
+    def __init__(self, tmp: Path) -> None:
+        """Lay it out under ``tmp``."""
+        self.tmp = tmp
+        self.proj = tmp / "projects" / "proj"
+        self.mem = self.proj / "memory"
+        self.mem.mkdir(parents=True)
+        self.state = tmp / "state"
+        now = time.time()
+        index = self.mem / "MEMORY.md"
+        index.write_text("- [a.md](a.md) — note\n")
+        os.utime(index, (now - 10_000, now - 10_000))
+        (self.mem / "a.md").write_text("# a\nalways says yes\n")
+        self.transcript = self.proj / "s1.jsonl"
+        records = [
+            {"type": "user", "message": {"content": "hello"}, "origin": {"kind": "human"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Write",
+                 "input": {"file_path": str(self.mem / "a.md"), "content": "# a\nalways says yes\n"}}]}},
+        ]
+        with self.transcript.open("w") as f:
+            for rec in records:
+                f.write(json.dumps({"timestamp": iso_ts(now), "sessionId": "s1", "cwd": str(self.proj), **rec}) + "\n")
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        claude = bin_dir / "claude"
+        claude.write_text(f"#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{FAKE_REPLY}'\n")
+        claude.chmod(0o755)
+        self.env = {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "HOME": str(tmp / "home"),
+            "CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp / "projects"),
+            "CC_MEMORY_CHECK_STATE_DIR": str(self.state),
+            "CC_MEMORY_CHECK_ENGINE": "ledger",
+        }
+        self.hook_input = {"session_id": "s1", "transcript_path": str(self.transcript),
+                           "hook_event_name": "Stop", "cwd": str(self.proj)}
+
+    def proc(self) -> HookProc:
+        """Start one Stop of the hook as a subprocess."""
+        return HookProc("memory_check:main", self.hook_input, self.tmp, self.env)
+
+    def entry(self) -> FileEntry:
+        """a.md's ledger entry."""
+        return Ledger.from_json(load_state(ledger_path(self.state, self.mem.resolve()))).files["a.md"]
+
+    def wakes(self) -> int:
+        """s1's wake count."""
+        return memory_check.SessionRec.from_json(load_state(memory_check.session_path(self.state, "s1", None))).wakes
+
+    def log(self) -> list[str]:
+        """The outcome column of the log."""
+        return [ln.split("\t", 3)[3] for ln in (self.state / "memory_check.log").read_text().splitlines()]
+
+    def judged_current(self) -> bool:
+        """a.md's current version is judged."""
+        e = self.entry()
+        return e.judged is not None and e.judged.hash == hashlib.sha256((self.mem / "a.md").read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def hw(tmp_path) -> HookWorld:
+    """A HookWorld in a fresh folder."""
+    return HookWorld(tmp_path)
+
+
+def test_whole_hook_delivers_with_fake_claude(hw):
+    with hw.proc() as p:
+        r = p.result()
+    assert r.returncode == 2, r.stderr
+    assert "memory check (round 1/5): 1 issue" in r.stderr and "[overclaim] p" in r.stderr
+    assert p.passed == BOUNDARIES + ["reason_written"]
+    assert hw.entry().findings[0].delivery == "issued" and hw.wakes() == 1
+
+
+@pytest.mark.parametrize("at", BOUNDARIES)
+def test_sigterm_at_each_boundary_then_next_stop_completes(hw, at):
+    with hw.proc() as p:
+        p.wait_at(at)
+        p.kill(signal.SIGTERM)
+        r = p.result()
+    assert r.returncode == 0 and "memory check" not in r.stderr, r.stderr
+    assert hw.log()[-1] == "killed:SIGTERM"
+    e = hw.entry() if ledger_path(hw.state, hw.mem.resolve()).exists() else None
+    assert e is None or (e.claim is None and all(f.delivery == "pending" for f in e.findings))
+    with hw.proc() as q:
+        r2 = q.result()
+    assert r2.returncode == 2, r2.stderr
+    assert hw.judged_current() and [f.delivery for f in hw.entry().findings] == ["issued"]
+    assert hw.wakes() == 1  # the killed check's wake, if taken, was given back
+
+
+@pytest.mark.parametrize("at", BOUNDARIES)
+def test_sigkill_at_each_boundary_no_skip(hw, at):
+    with hw.proc() as p:
+        p.wait_at(at)
+        p.kill(signal.SIGKILL)
+        r = p.result()
+    assert r.returncode == -signal.SIGKILL
+    with hw.proc() as q:
+        r2 = q.result()
+    # The dead holder's claim dies by pid; the next Stop completes the work.
+    assert hw.judged_current() and hw.entry().claim is None
+    [f] = hw.entry().findings
+    assert f.delivery == "issued"
+    if at == "issued":
+        # Hole 2 (spec §5): issued, then killed before the reason was written; not re-delivered.
+        assert r2.returncode == 0 and hw.wakes() == 1
+    else:
+        assert r2.returncode == 2, r2.stderr
+        # A wake taken by the killed check is lost with it (one wake-up fewer this round).
+        assert hw.wakes() == (2 if at == "wake_counted" else 1)
+
+
+def test_sigterm_after_issued_before_reason_reverts_and_returns_wake(hw):  # case 10
+    with hw.proc() as p:
+        p.wait_at("issued")
+        assert hw.entry().findings[0].delivery == "issued" and hw.wakes() == 1
+        p.kill(signal.SIGTERM)
+        r = p.result()
+    assert r.returncode == 0 and r.stderr == ""
+    [f] = hw.entry().findings
+    assert f.delivery == "pending" and f.id is None and hw.wakes() == 0
+    with hw.proc() as q:
+        r2 = q.result()
+    assert r2.returncode == 2 and "[overclaim] p" in r2.stderr

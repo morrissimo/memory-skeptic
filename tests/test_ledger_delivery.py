@@ -289,6 +289,27 @@ def test_reset_is_applied_once_by_overlapping_stops(ew):
     assert ew.session("s1").wakes == 1
 
 
+def test_wake_given_back_across_a_reset_is_not_taken_from_the_new_round(ew, monkeypatch):  # G5
+    # A takes a wake, then the person types, B resets the count and delivers A's finding.
+    # A lost the compare-and-set; its wake belonged to the old round, so the new round's
+    # count (B's one wake-up) must stand.
+    pending_by_a_dead_check(ew, monkeypatch)
+    set_wakes(ew, 3)
+    with Scheduler(0, ew.clock) as sched:
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        for _ in range(50):
+            if sched.step("A") in ("wake_counted", None):
+                break
+        assert a.at == "wake_counted" and ew.session("s1").wakes == 4
+        ew.prompt("s1")
+        b = sched.spawn("B", lambda: ew.stop("s1", rt=sched.runtime("B")))
+        while b.runnable:
+            sched.step("B")
+        sched.run_all()
+    assert b.result.code == 2 and a.result.code == 0 and "delivered:none" in ew.log()
+    assert ew.session("s1").wakes == 1
+
+
 def test_resolved_index_finding_dropped_before_redelivery(ew):  # case 11
     past_start(ew)
     set_wakes(ew, MAX_ROUNDS)

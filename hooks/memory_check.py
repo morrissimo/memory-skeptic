@@ -1336,6 +1336,9 @@ class SessionRec(_Json):
     # A first-sight rescan from byte 0 is under way across Stops (a partial scan, review
     # S2): continue it from ``offset`` rather than restarting it at 0.
     rescanning: bool = False
+    # How many wake resets were applied (decision C). A wake taken before a reset is
+    # given back only if none was applied since, so it never lowers the new round's count.
+    resets: int = 0
 
     @classmethod
     def from_json(cls, d: dict) -> Self:
@@ -1351,6 +1354,7 @@ class SessionRec(_Json):
             first_ts=_field(d, "first_ts", "float?", None),
             touched={_json_value(k, "str", "touched"): TouchedFolder.from_json(v) for k, v in touched.items()},
             rescanning=_field(d, "rescanning", "bool", False),
+            resets=_field(d, "resets", "int", 0),
         )
 
 
@@ -2829,6 +2833,8 @@ class CheckState:
     issued: list[tuple[str, str, str]] = field(default_factory=list)
     issued_id: str | None = None
     wake_taken: bool = False
+    # ``SessionRec.resets`` when the wake was taken (see ``_give_wake_back``).
+    wake_resets: int = 0
     reason_written: bool = False
     owed_left: int = 0
     previous: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
@@ -2961,30 +2967,24 @@ def _release(ctx: CheckContext, st: CheckState, keys: Iterable[tuple[str, str]],
             _log(ctx, f"ledger corrupt:{folder}")
 
 
-def _release_all_quietly(ctx: CheckContext, st: CheckState) -> None:
-    """Best-effort release of every claim this check holds (after an error or SIGTERM)."""
-    try:
-        _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
-    except Exception:
-        pass  # the claims die with this process or at their expiry
-
-
 def run_ledger_check(ctx: CheckContext) -> int:
-    """Run one engine check (spec §3 "A check", steps 1–4, one batch); always returns 0 here.
+    """Run one engine check (spec §3 "A check", steps 1–7); return the exit code.
 
-    G3: no failure blocks the session. ``Terminated`` (SIGTERM) and every exception
-    release this check's claims, best effort, and log ``killed:SIGTERM`` or
-    ``error:<type>`` as the outcome.
+    G3: no failure blocks the session. On ``Terminated`` (SIGTERM) and on every exception,
+    ``_cleanup`` releases this check's claims and undoes a delivery whose reason was not
+    written, best effort; ``killed:SIGTERM`` or ``error:<type>`` is logged as the outcome
+    and the exit code is 0 (§3 "Termination": exit 2 from a hook being terminated is
+    not relied on).
     """
     st = ctx.state
     try:
         return _ledger_check(ctx, st)
     except Terminated as exc:
-        _release_all_quietly(ctx, st)
+        _cleanup(ctx)
         _log(ctx, f"killed:{signal.Signals(exc.signum).name}")
         return 0
     except Exception as exc:  # never break the session (G3)
-        _release_all_quietly(ctx, st)
+        _cleanup(ctx)
         _log(ctx, f"error:{type(exc).__name__}")
         return 0
 
@@ -3317,6 +3317,7 @@ def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning:
         """Merge and move the position in the locked record."""
         if p.reset_end is not None and (p.scan.rescanned or rec.offset < p.reset_end):
             rec.wakes = 0
+            rec.resets += 1
         merge_touched(rec.touched, p.new_ev)
         if force or p.scan.rescanned or p.scan.offset >= rec.offset:
             rec.offset, rec.anchor = p.scan.offset, p.scan.anchor
@@ -3442,11 +3443,17 @@ def _hook_finding(ctx: CheckContext, h: str, body: dict, at: float) -> StoredFin
     )
 
 
-def _ledger_hold[T](ctx: CheckContext, folder: str, fn: Callable[[Ledger], T], missing: Callable[[], T]) -> T:
-    """``update_ledger`` for the audit steps: a lost ledger gives ``missing()``; a corrupt
-    one is moved aside and logged (review N4), and also gives ``missing()``."""
+def _ledger_hold[T](
+    ctx: CheckContext,
+    folder: str,
+    fn: Callable[[Ledger], T],
+    missing: Callable[[], T],
+    wait: float = SHORT_LOCK_WAIT,
+) -> T:
+    """``update_ledger`` for the audit and delivery steps: a lost ledger gives ``missing()``;
+    a corrupt one is moved aside and logged (review N4), and also gives ``missing()``."""
     try:
-        return update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=missing)
+        return update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=missing, wait=wait)
     except CorruptState:
         _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
         _log(ctx, f"ledger corrupt:{folder}")
@@ -3901,7 +3908,10 @@ def _delivery_rows(
 
 
 def _each_folder[T](
-    ctx: CheckContext, keys: Iterable[tuple[str, str, str]], fn: Callable[[Ledger, list[tuple[str, str]]], list[T]]
+    ctx: CheckContext,
+    keys: Iterable[tuple[str, str, str]],
+    fn: Callable[[Ledger, list[tuple[str, str]]], list[T]],
+    wait: float = SHORT_LOCK_WAIT,
 ) -> list[T]:
     """Run ``fn`` under each folder's ledger lock with that folder's (name, key) pairs; collect results."""
     by_folder: dict[str, list[tuple[str, str]]] = {}
@@ -3909,7 +3919,7 @@ def _each_folder[T](
         by_folder.setdefault(folder, []).append((name, key))
     out: list[T] = []
     for folder, pairs in by_folder.items():
-        out += _ledger_hold(ctx, folder, lambda led, pairs=pairs: fn(led, pairs), list)
+        out += _ledger_hold(ctx, folder, lambda led, pairs=pairs: fn(led, pairs), list, wait=wait)
     return out
 
 
@@ -3919,6 +3929,59 @@ def _drop_locked(led: Ledger, drops: list[tuple[str, str]]) -> None:
         e = led.files.get(name)
         if e is not None:
             e.findings = [f for f in e.findings if not (f.key == key and f.delivery in ("pending", "unresolved"))]
+
+
+def _give_wake_back(ctx: CheckContext, wait: float = SHORT_LOCK_WAIT) -> None:
+    """Undo this check's ``wakes += 1``, unless a reset was applied since it was taken
+    (the wake belonged to the old round; taking it from the new one would allow a sixth)."""
+    st = ctx.state
+
+    def fn(rec: SessionRec) -> None:
+        """Give the wake back within the same round only."""
+        if rec.resets == st.wake_resets:
+            rec.wakes = max(0, rec.wakes - 1)
+
+    update_session(ctx.state_dir, ctx.session_id, ctx.agent_id, fn, ctx.rt, wait=wait)
+    st.wake_taken = False
+
+
+def _revert_issued(ctx: CheckContext, wait: float = SHORT_LOCK_WAIT) -> None:
+    """Termination: this check's ``issued`` findings back to ``pending``, where ``id`` still matches."""
+    st = ctx.state
+
+    def fn(led: Ledger, pairs: list[tuple[str, str]]) -> list[None]:
+        """Revert by key and id."""
+        for name, key in pairs:
+            e = led.files.get(name)
+            for f in e.findings if e is not None else []:
+                if f.key == key and f.delivery == "issued" and f.id == st.issued_id:
+                    f.delivery, f.id, f.issued_at = "pending", None, None
+        return []
+
+    _each_folder(ctx, st.issued, fn, wait=wait)
+
+
+def _cleanup(ctx: CheckContext) -> None:
+    """§3 "Termination", best effort, each step on its own: release claims; if findings
+    were issued but the reason not written, revert them and give the wake back. Locks
+    are waited for ``CLEANUP_LOCK_WAIT`` at most, to finish inside the kill window."""
+    st = ctx.state
+    try:
+        _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
+    except Exception:
+        pass  # the claims die with this process or at their expiry
+    if st.reason_written:
+        return
+    if st.issued:
+        try:
+            _revert_issued(ctx, wait=CLEANUP_LOCK_WAIT)
+        except Exception:
+            pass  # left issued and never shown (spec §5, hole 2)
+    if st.wake_taken:
+        try:
+            _give_wake_back(ctx, wait=CLEANUP_LOCK_WAIT)
+        except Exception:
+            pass  # one wake-up fewer this round
 
 
 def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
@@ -3946,6 +4009,7 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
         if rec.wakes >= MAX_ROUNDS:
             return None
         rec.wakes += 1
+        st.wake_resets = rec.resets
         return rec.wakes
 
     wake_no = update_session(ctx.state_dir, ctx.session_id, ctx.agent_id, take, ctx.rt)
@@ -3986,16 +4050,16 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
                 continue
             f.delivery, f.id, f.issued_at = "issued", st.issued_id, at
             done.append((led.folder, name, dataclasses.replace(f)))
+            # Noted as it happens, so a termination between folders reverts this one too
+            # (a key noted but not saved is harmless: the revert matches ``id``).
+            st.issued.append((led.folder, name, key))
         return done
 
     issued = _each_folder(ctx, [(folder, name, f.key) for folder, name, f in shown], issue)
-    st.issued = [(folder, name, f.key) for folder, name, f in issued]
     _checkpoint("issued")
     if not issued:
-        # Lost the compare-and-set: give the wake back.
-        update_session(ctx.state_dir, ctx.session_id, ctx.agent_id,
-                       lambda rec: setattr(rec, "wakes", max(0, rec.wakes - 1)), ctx.rt)
-        st.wake_taken = False
+        # Lost the compare-and-set: another check delivered them. Give the wake back.
+        _give_wake_back(ctx)
         st.outcome = "delivered:none"
         return 0
     order = {(folder, name, f.key): i for i, (folder, name, f) in enumerate(shown)}
