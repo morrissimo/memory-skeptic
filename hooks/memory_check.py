@@ -2997,22 +2997,22 @@ def run_ledger_check(ctx: CheckContext) -> int:
     """Run one engine check (spec §3 "A check", steps 1–7); return the exit code.
 
     G3: no failure blocks the session. On ``Terminated`` (SIGTERM) and on every exception,
-    ``_cleanup`` releases this check's claims and undoes a delivery whose reason was not
-    written, best effort; ``killed:SIGTERM`` or ``error:<type>`` is logged as the outcome
-    and the exit code is 0 (§3 "Termination": exit 2 from a hook being terminated is
-    not relied on).
+    ``_cleanup`` releases this check's claims and undoes its delivery (on a Stop even if
+    the reason was written, since exit 0 shows nothing), best effort; ``killed:SIGTERM``
+    or ``error:<type>`` is logged as the outcome and the exit code is 0 (§3
+    "Termination": exit 2 from a hook being terminated is not relied on).
     """
     st = ctx.state
     try:
         return _ledger_check(ctx, st)
     except Terminated as exc:
-        _cleanup(ctx)
-        _log(ctx, f"killed:{signal.Signals(exc.signum).name}")
-        return 0
+        outcome = f"killed:{signal.Signals(exc.signum).name}"
     except Exception as exc:  # never break the session (G3)
-        _cleanup(ctx)
-        _log(ctx, f"error:{type(exc).__name__}")
-        return 0
+        outcome = f"error:{type(exc).__name__}"
+    # Exit 0 from here: on a Stop nothing was shown, even if the reason was written (review B1).
+    _cleanup(ctx)
+    _log(ctx, outcome)
+    return 0
 
 
 @dataclass
@@ -3988,15 +3988,25 @@ def _revert_issued(ctx: CheckContext, wait: float = SHORT_LOCK_WAIT) -> None:
 
 
 def _cleanup(ctx: CheckContext) -> None:
-    """§3 "Termination", best effort, each step on its own: release claims; if findings
-    were issued but the reason not written, revert them and give the wake back. Locks
-    are waited for ``CLEANUP_LOCK_WAIT`` at most, to finish inside the kill window."""
+    """§3 "Termination", best effort, each step on its own, for a check about to exit 0:
+    release claims; revert this check's ``issued`` findings to ``pending`` and give the
+    wake back. Locks are waited for ``CLEANUP_LOCK_WAIT`` at most, to finish inside the
+    kill window.
+
+    On a Stop the revert happens even if the reason was written: a Stop's wake-up is
+    stderr *and* exit 2, so with exit 0 nothing was shown (review B1). Idempotent: a
+    second call finds nothing left to do.
+    """
     st = ctx.state
     try:
         _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
     except Exception:
         pass  # the claims die with this process or at their expiry
-    if st.reason_written:
+    if st.reason_written and ctx.agent_id is not None:
+        # A subagent's delivery is the JSON block on stdout with exit 0: once written it
+        # was shown, so reverting would show it twice. The opposite hazard: a kill between
+        # ``stdout.write`` and ``reason_written = True`` still reverts, and a block that did
+        # reach stdout is shown again at the next stop (PR 5, when this path goes live).
         return
     if st.issued:
         try:
@@ -4143,6 +4153,9 @@ def main(
     # The lock wait and the Haiku call must both end before Claude Code's timeout.
     deadline = started + hook_timeout(env) - SAFETY_MARGIN
     session_id, agent_id = "?", None
+    # The engine check, once built: a SIGTERM that lands after it returned must still undo
+    # its delivery, since this function then returns 0 (review B1).
+    ctx: CheckContext | None = None
     try:
         rotate_log(state_dir, log_max_bytes(env))
         # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
@@ -4205,9 +4218,13 @@ def main(
                 name,
             )
     except Terminated as exc:
+        if ctx is not None:
+            _cleanup(ctx)
         log(state_dir, now, session_id, agent_id, f"killed:{signal.Signals(exc.signum).name}")
         return 0
     except Exception as exc:  # never break the session
+        if ctx is not None:
+            _cleanup(ctx)
         log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
         return 0
 

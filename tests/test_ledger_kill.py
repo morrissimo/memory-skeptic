@@ -224,6 +224,63 @@ def test_sigterm_after_issued_before_reason_reverts_and_returns_wake_in_process(
     assert r2.code == 2 and ew.entry("a.md").findings[0].delivery == "issued" and ew.session("s1").wakes == 1
 
 
+@pytest.mark.parametrize("exc", [Terminated(signal.SIGTERM), OSError("log full")])
+def test_stop_killed_after_reason_written_reverts_and_next_stop_delivers(ew, monkeypatch, exc):  # review B1
+    # On a Stop the wake-up is stderr *and* exit 2; exit 0 shows nothing, so a check that
+    # returns 0 must revert even after writing the reason, or the findings are lost.
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    real = memory_check._checkpoint
+    fired: list[str] = []
+
+    def cp(name):
+        real(name)
+        if name == "reason_written" and not fired:
+            fired.append(name)
+            raise exc
+
+    monkeypatch.setattr(memory_check, "_checkpoint", cp)
+    r = ew.stop("s1")
+    assert r.code == 0 and "[overclaim]" in r.err  # written, but exit 0: never shown
+    assert ew.log()[-1] == ("killed:SIGTERM" if isinstance(exc, Terminated) else "error:OSError")
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "pending" and f.id is None and ew.session("s1").wakes == 0
+    monkeypatch.undo()
+    r2 = ew.stop("s1")
+    assert r2.code == 2 and "[overclaim] said once" in r2.err
+    assert ew.entry("a.md").findings[0].delivery == "issued" and ew.session("s1").wakes == 1
+
+
+def test_stop_killed_after_check_returned_reverts_in_main(ew, monkeypatch):  # review B1, main()'s handler
+    # SIGTERM after run_ledger_check returned 2 but before main() did: main() returns 0,
+    # so it too must undo the delivery.
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    real = memory_check.run_ledger_check
+
+    def then_killed(ctx):
+        assert real(ctx) == 2
+        raise Terminated(signal.SIGTERM)
+
+    monkeypatch.setattr(memory_check, "run_ledger_check", then_killed)
+    assert ew.stop("s1").code == 0 and ew.log()[-1] == "killed:SIGTERM"
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "pending" and ew.session("s1").wakes == 0
+
+
+def test_subagent_reason_written_is_not_reverted(ew, monkeypatch):  # review B1: the subagent path
+    # A subagent's delivery is stdout plus exit 0: once written, it was shown. Reverting
+    # would show it again at the next stop.
+    monkeypatch.setattr(memory_check, "resolve_transcript", lambda hi: (ew.transcript("s1"), "ag1"))
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    sigterm_at(monkeypatch, "reason_written")
+    r = ew.stop("s1")
+    assert r.code == 0 and '"decision": "block"' in r.out and ew.log()[-1] == "killed:SIGTERM"
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "issued" and ew.session("s1", "ag1").wakes == 1
+
+
 def test_error_after_wake_taken_gives_it_back(ew, monkeypatch):  # G3 path shares the cleanup
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
@@ -400,3 +457,20 @@ def test_sigterm_after_issued_before_reason_reverts_and_returns_wake(hw):  # cas
     with hw.proc() as q:
         r2 = q.result()
     assert r2.returncode == 2 and "[overclaim] p" in r2.stderr
+
+
+def test_sigterm_after_reason_written_reverts_and_next_stop_delivers(hw):  # review B1, real process
+    with hw.proc() as p:
+        p.wait_at("reason_written")
+        assert hw.entry().findings[0].delivery == "issued" and hw.wakes() == 1
+        p.kill(signal.SIGTERM)
+        r = p.result()
+    # The reason reached stderr, but with exit 0 Claude Code shows nothing.
+    assert r.returncode == 0 and "[overclaim] p" in r.stderr
+    assert hw.log()[-1] == "killed:SIGTERM"
+    [f] = hw.entry().findings
+    assert f.delivery == "pending" and f.id is None and hw.wakes() == 0
+    with hw.proc() as q:
+        r2 = q.result()
+    assert r2.returncode == 2 and "[overclaim] p" in r2.stderr
+    assert [f.delivery for f in hw.entry().findings] == ["issued"] and hw.wakes() == 1
