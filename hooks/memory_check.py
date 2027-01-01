@@ -2848,7 +2848,8 @@ class CheckState:
     claims. ``issued`` lists the findings this check marked ``issued`` (with
     ``issued_id``); ``wake_taken`` and ``reason_written`` say how far delivery got.
     ``previous`` holds, per claimed file, the findings shown to Claude for its prior
-    judged version (PREVIOUS FINDINGS). ``committed`` lists findings this check stored,
+    judged version (PREVIOUS FINDINGS). ``failing`` marks claimed files whose version
+    already failed. ``committed`` lists findings this check stored,
     which are delivery candidates. ``touched`` and ``first_ts`` are this session's
     evidence, for the binding rule when claiming mid-check. ``outcome`` is the final log
     line once delivery has decided it.
@@ -2864,6 +2865,9 @@ class CheckState:
     reason_written: bool = False
     owed_left: int = 0
     previous: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
+    # Claimed files whose current version already failed (``fails`` when claimed): each
+    # gets a call of its own after the other batches (step 4a as amended, review S1).
+    failing: dict[tuple[str, str], int] = field(default_factory=dict)
     committed: list[tuple[str, str, str]] = field(default_factory=list)
     touched: dict[str, TouchedFolder] = field(default_factory=dict)
     first_ts: float | None = None
@@ -3315,6 +3319,7 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
                 key = (folder, item.name)
                 st.claims[key] = o.claim
                 st.items[key] = OwedItem(folder, item.name, o.disk.hash, o.disk.mtime, o.disk.size, item.excerpt)
+                _note_failing(st, key, led.files.get(item.name), o.disk.hash)
             elif o.status == "claimed_elsewhere" and o.disk.hash is not None:
                 poll.append(OwedItem(folder, item.name, o.disk.hash, o.disk.mtime, o.disk.size, item.excerpt))
             elif o.status == "unreadable":
@@ -3452,6 +3457,25 @@ def _prior_findings(e: FileEntry) -> list[dict]:
     return out
 
 
+def _note_failing(st: CheckState, key: tuple[str, str], e: FileEntry | None, h: str) -> None:
+    """Mark a just-claimed file whose version ``h`` already failed (``fails > 0`` for ``h``)."""
+    if e is not None and e.fails > 0 and e.fails_hash == h:
+        st.failing[key] = e.fails
+    else:
+        st.failing.pop(key, None)
+
+
+def _batches(st: CheckState, items: list[OwedItem]) -> list[list[OwedItem]]:
+    """``make_batches`` for the files that have not failed, then one call per failing file
+    (step 4a as amended, review S1): a file that keeps failing can't starve the files
+    batched with it. Failing files go fewest failures first, so with a dead CLI every
+    file reaches ``FAILS_TO_REPORT`` in turn rather than the first by name only."""
+    ok = [it for it in items if (it.folder, it.name) not in st.failing]
+    bad = sorted((it for it in items if (it.folder, it.name) in st.failing),
+                 key=lambda it: (st.failing[(it.folder, it.name)], it.folder, it.name))
+    return make_batches(ok) + [[it] for it in bad]
+
+
 def _settled_in(st: CheckState, folder: str) -> Callable[[FileEntry, DiskFile], bool]:
     """The binding-rule test (``settled_for``) for ``folder``, with this session's evidence."""
     tf = st.touched.get(folder)
@@ -3499,13 +3523,14 @@ def audit_batches(
     can still start above ``HAIKU_FLOOR``, the next batch is read, sent and committed
     (``_audit_batch``). A file changed since its claim is re-claimed and requeued (4c).
     A failed batch of several files is retried one file at a time; after
-    ``MAX_FAILED_CALLS`` failed calls in a row no more calls are made (4a). When the
+    ``MAX_FAILED_CALLS`` failed calls in a row no more calls are made (4a). A file whose
+    version already failed gets a call of its own, after the others (``_batches``). When the
     batches run out, ``poll`` items are tried every ``CLAIM_POLL`` seconds and audited
     once claimed (step 5). Whatever is left is released and logged ``owed:<hash8>``.
     """
     st = ctx.state
     out = AuditOutcome()
-    queue: deque[list[OwedItem]] = deque(make_batches(items))
+    queue: deque[list[OwedItem]] = deque(_batches(st, items))
     waiting = list(poll)
     reclaims: dict[tuple[str, str], int] = {}
     failed_in_a_row = 0
@@ -3515,7 +3540,7 @@ def audit_batches(
                 break
             got = _claim_waiting(ctx, waiting, out)
             if got:
-                queue.extend(make_batches(got))
+                queue.extend(_batches(st, got))
             elif waiting:
                 ctx.rt.sleep(CLAIM_POLL)
             continue
@@ -3550,27 +3575,27 @@ def _claim_waiting(ctx: CheckContext, waiting: list[OwedItem], out: AuditOutcome
     for folder, its in by_folder.items():
         settled = _settled_in(st, folder)
 
-        def fn(led: Ledger, its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, list[dict]]]:
+        def fn(led: Ledger, its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, FileEntry | None]]:
             """Claim what can be claimed now, by the disk's current version."""
-            res: list[tuple[OwedItem, ClaimOutcome | None, list[dict]]] = []
+            res: list[tuple[OwedItem, ClaimOutcome | None, FileEntry | None]] = []
             now = ctx.rt.wall()
             for it in its:
                 if (folder, it.name) in st.claims:
-                    res.append((it, None, []))  # already this check's (review of PR 2)
+                    res.append((it, None, None))  # already this check's (review of PR 2)
                     continue
-                e = led.files.get(it.name)
-                prev = _prior_findings(e) if e is not None else []
                 o = claim_fresh(led, Path(folder), it.name, ctx.holder, now, ctx.rt.pid_exists, settled)
                 if o.status == "unreadable":
                     led.files.setdefault(it.name, FileEntry()).fails += 1
-                res.append((it, o, prev))
+                # A copy of the entry as claimed: its PREVIOUS FINDINGS and failure count.
+                e = led.files.get(it.name)
+                res.append((it, o, FileEntry.from_json(e.to_json()) if e is not None else None))
             return res
 
-        def lost(its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, list[dict]]]:
+        def lost(its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, FileEntry | None]]:
             """The ledger is gone: nothing can be claimed here; the next Stop sees first sight."""
-            return [(it, ClaimOutcome("gone", DiskFile(it.name, it.hash, it.mtime, it.size)), []) for it in its]
+            return [(it, ClaimOutcome("gone", DiskFile(it.name, it.hash, it.mtime, it.size)), None) for it in its]
 
-        for it, o, prev in _ledger_hold(ctx, folder, fn, lost):
+        for it, o, e in _ledger_hold(ctx, folder, fn, lost):
             key = (folder, it.name)
             if o is None:
                 continue
@@ -3578,7 +3603,8 @@ def _claim_waiting(ctx: CheckContext, waiting: list[OwedItem], out: AuditOutcome
                 st.claims[key] = o.claim
                 new = OwedItem(folder, it.name, o.disk.hash, o.disk.mtime, o.disk.size, it.excerpt)
                 st.items[key] = new
-                st.previous.setdefault(key, prev)
+                st.previous.setdefault(key, _prior_findings(e) if e is not None else [])
+                _note_failing(st, key, e, o.disk.hash)
                 got.append(new)
             elif o.status == "claimed_elsewhere" and o.disk.hash is not None:
                 waiting.append(OwedItem(folder, it.name, o.disk.hash, o.disk.mtime, o.disk.size, it.excerpt))

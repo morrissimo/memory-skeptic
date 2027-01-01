@@ -2,9 +2,10 @@
 §8 cases 7, 8, 19; Review Focus 4)."""
 
 import hashlib
+from pathlib import Path
 
 import memory_check
-from ledger_helpers import EngineWorld, ew  # noqa: F401 - fixture
+from ledger_helpers import EngineWorld, ew, prompt_files  # noqa: F401 - fixture
 from memory_check import FAILS_TO_REPORT, hash8
 
 
@@ -97,6 +98,40 @@ def test_one_bad_file_in_batch_singles_retried_good_files_judged(ew):  # case 7
     assert ew.entry("a.md").judged and ew.entry("c.md").judged
     assert ew.entry("b.md").judged is None and ew.entry("b.md").fails == 1
     assert ew.log()[-1] == "left:1"
+
+
+def test_a_file_that_keeps_failing_does_not_starve_the_files_after_it(ew):  # review S1, step 4a amended
+    ew.runner.unusable_for("f0.md")  # sorts first: its batch fails, then it fails alone
+    ew.write_tool_many("s1", 3)
+    for _ in range(6):
+        ew.stop("s1")
+    assert ew.entry("f1.md").judged and ew.entry("f2.md").judged
+    assert ew.entry("f0.md").judged is None and ew.entry("f0.md").fails >= FAILS_TO_REPORT
+    [f] = not_audited(ew, "f0.md")
+    assert f.delivery == "issued"
+
+
+def test_failing_file_gets_its_own_call_after_the_others(ew):  # review S1
+    ew.runner.unusable_for("f0.md")
+    ew.write_tool_many("s1", 3)
+    ew.stop("s1")  # batch of three fails; f0 alone fails; the check stops calling
+    assert [ew.entry(f"f{i}.md").fails for i in range(3)] == [1, 0, 0]
+    calls = ew.runner.calls
+    ew.stop("s1")
+    # f1 and f2 in one batch first; f0 alone after them: one failed call.
+    files = [[Path(p).name for p in prompt_files(pr)] for pr in ew.runner.prompts[calls:]]
+    assert files == [["f1.md", "f2.md"], ["f0.md"]]
+    assert ew.entry("f1.md").judged and ew.entry("f2.md").judged and ew.entry("f0.md").fails == 2
+
+
+def test_dead_cli_reaches_every_file_in_turn(ew):  # review S1: not only the first file
+    ew.runner.fail_always()
+    ew.write_tool_many("s1", 3)
+    for _ in range(8):
+        ew.stop("s1")
+        assert ew.runner.calls <= 2 * 8
+    assert all(ew.entry(f"f{i}.md").fails >= FAILS_TO_REPORT for i in range(3))
+    assert all(len(not_audited(ew, f"f{i}.md")) == 1 for i in range(3))
 
 
 def test_unreadable_file_among_readable(ew):  # case 19
