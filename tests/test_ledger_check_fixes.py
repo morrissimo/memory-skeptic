@@ -261,7 +261,10 @@ def test_write_into_a_memory_folder_created_after_the_stop_is_audited(ew, form):
 
 
 def test_outcome_counts_versions_left_owed(ew):
+    # PR 4: the second batch would run, so run out of time instead: the first call takes
+    # 80 of the 112 s, leaving less than HAIKU_FLOOR for the batch holding f3.
     ew.write_tool_many("s1", 4, size=9_000)
+    ew.runner.on_call(lambda: ew.tick(80))
     ew.stop("s1")
     assert ew.log()[-2:] == [f"owed:{hash8(sha(ew.path('f3.md')))}", "left:1"]
 
@@ -304,7 +307,7 @@ def test_unreadable_excerpt_transcript_gives_a_no_excerpt_verdict(ew, monkeypatc
     finally:
         t.chmod(0o600)
     e = ew.entry("a.md")
-    assert e.judged and e.judged.no_excerpt and "(none available)" in ew.runner.prompts[0]
+    assert e.judged and e.judged.no_excerpt and memory_check.NO_EXCERPT_NOTICE in ew.runner.prompts[0]  # PR 4
 
 
 # ---- N3: bounded session evidence ----

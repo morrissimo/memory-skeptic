@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -2711,6 +2712,59 @@ CLEANUP_LOCK_WAIT = 1.0
 # Step 1 reads evidence for at most this share of the hook timeout, then saves how far
 # it got and ends the check (``scan:partial``); the next Stop continues (review S2).
 SCAN_BUDGET_SHARE = 0.5
+# Step 5: how often a check looks again at a file another process has claimed.
+CLAIM_POLL = 1.0
+# Step 4c: how many times one check re-claims a file that changed while it was audited.
+MAX_RECLAIMS = 2
+# Step 4a: a check stops calling the runner after this many failed calls in a row.
+MAX_FAILED_CALLS = 2
+# "Repeated failure": failed audits of one version before the "could not be audited" finding.
+FAILS_TO_REPORT = 3
+# Categories only the hook itself may use, for the findings it writes (never Haiku).
+HOOK_CATEGORIES = ("too-large", "not-audited")
+# Decision G: the RECENT CONVERSATION of a batch whose files have no excerpt. The engine
+# only; the matching SYSTEM_PROMPT sentence waits for the cutover (PR 5), because the
+# v0.3.0 path shares that prompt. [Wording for approval.]
+NO_EXCERPT_NOTICE = (
+    "NO CONVERSATION AVAILABLE: these files changed with no record of the conversation that produced them. "
+    "Do not report anything that depends on the conversation (claims unsupported by it, or overclaims judged "
+    "against it). Still check each file's own content and its consistency with the sibling memories."
+)
+# Decision A: the deterministic finding for a file cut to WRITTEN_FILE_BUDGET. [Wording for approval.]
+TOO_LARGE_PROBLEM = "Only the first {n:,} of {total:,} characters of this file were audited; the rest was not checked."
+TOO_LARGE_SUGGESTION = "Split this file or shorten it so all of it can be checked."
+# "Repeated failure": the deterministic finding after FAILS_TO_REPORT failed audits. [Wording for approval.]
+NOT_AUDITED_PROBLEM = "This version of the file could not be audited: the checker failed {n} times."
+NOT_AUDITED_SUGGESTION = "Nothing to fix unless the file looks wrong to you; later checks will keep trying."
+
+
+@dataclass
+class CheckState:
+    """Per-check state: what this check holds and has done, for the batch loop, delivery and
+    the termination cleanup (spec §3 "Termination").
+
+    ``claims`` are this check's live claims by (folder, name), and ``items`` what each
+    claims. ``issued`` lists the findings this check marked ``issued`` (with
+    ``issued_id``); ``wake_taken`` and ``reason_written`` say how far delivery got.
+    ``previous`` holds, per claimed file, the findings shown to Claude for its prior
+    judged version (PREVIOUS FINDINGS). ``committed`` lists findings this check stored,
+    which are delivery candidates. ``touched`` and ``first_ts`` are this session's
+    evidence, for the binding rule when claiming mid-check. ``outcome`` is the final log
+    line once delivery has decided it.
+    """
+
+    claims: dict[tuple[str, str], Claim] = field(default_factory=dict)
+    items: dict[tuple[str, str], OwedItem] = field(default_factory=dict)
+    issued: list[tuple[str, str, str]] = field(default_factory=list)
+    issued_id: str | None = None
+    wake_taken: bool = False
+    reason_written: bool = False
+    owed_left: int = 0
+    previous: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
+    committed: list[tuple[str, str, str]] = field(default_factory=list)
+    touched: dict[str, TouchedFolder] = field(default_factory=dict)
+    first_ts: float | None = None
+    outcome: str | None = None
 
 
 @dataclass
@@ -2741,16 +2795,8 @@ class CheckContext:
     # In ``rt.mono()`` time: step 1 stops reading evidence after this (review S2).
     # None: no limit.
     scan_deadline: float | None = None
-
-
-@dataclass
-class CheckState:
-    """Per-check state: this check's live claims, by (folder, name), with what was claimed,
-    and how many versions it logged as left owed."""
-
-    claims: dict[tuple[str, str], Claim] = field(default_factory=dict)
-    items: dict[tuple[str, str], OwedItem] = field(default_factory=dict)
-    owed_left: int = 0
+    # This check's own state (Task 4.4): claims, issued findings, wake taken.
+    state: CheckState = field(default_factory=CheckState)
 
 
 def apply_stale(entry: FileEntry, key: str) -> None:
@@ -2851,7 +2897,7 @@ def run_ledger_check(ctx: CheckContext) -> int:
     release this check's claims, best effort, and log ``killed:SIGTERM`` or
     ``error:<type>`` as the outcome.
     """
-    st = CheckState()
+    st = ctx.state
     try:
         return _ledger_check(ctx, st)
     except Terminated as exc:
@@ -3056,28 +3102,14 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     for line in lines:
         _log(ctx, line)
 
-    # ---- steps 3 and 4: audit one batch, commit ----
-    stored = 0
-    if st.claims:
-        if ctx.deadline - ctx.rt.mono() < HAIKU_FLOOR:
-            leftovers = list(st.items.values())
-            _release(ctx, st, list(st.claims))
-            for item in leftovers + poll:
-                _log_owed(ctx, st, item.hash)
-            _log(ctx, "no time")
-            return 0
-        result = _audit_one_batch(ctx, st)
-        if isinstance(result, str):
-            return 0  # already logged its outcome
-        stored = result
-    leftovers = [st.items[k] for k in st.claims]
-    _release(ctx, st, list(st.claims))
-    for item in leftovers + poll:
-        _log_owed(ctx, st, item.hash)
-    if stored:
-        _log(ctx, f"stored:{stored}")
-    else:
-        _log(ctx, f"left:{st.owed_left}" if st.owed_left else "clean")
+    # ---- steps 3–5: audit in batches, re-claim changed files, poll others' claims ----
+    st.touched, st.first_ts = p.touched, p.first_ts
+    audit = audit_batches(ctx, st.claims, [st.items[k] for k in st.claims], poll=poll)
+    if st.outcome is None and st.committed:
+        st.outcome = f"stored:{len(st.committed)}"
+    if st.outcome is None:
+        st.outcome = "no time" if audit.no_time else (f"left:{st.owed_left}" if st.owed_left else "clean")
+    _log(ctx, st.outcome)
     return 0
 
 
@@ -3123,6 +3155,12 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
         """Apply this folder's share of the decision to its ledger; return the log lines."""
         out: list[str] = []
         now = ctx.rt.wall()
+        for item in d.owed:
+            # Before stale findings are dropped below: the prior version's findings are
+            # this audit's PREVIOUS FINDINGS.
+            e = led.files.get(item.name)
+            if item.folder == folder and e is not None:
+                st.previous.setdefault((folder, item.name), _prior_findings(e))
         for f, name, rec in d.baseline_new:
             if f == folder and name not in led.files:
                 led.files[name] = FileEntry(baseline=rec)
@@ -3218,126 +3256,466 @@ def _match_findings(findings: list[dict], paths: list[Path]) -> dict[Path, list[
     return out
 
 
-def _audit_one_batch(ctx: CheckContext, st: CheckState) -> int | str:
-    """Steps 3 and 4b for one batch (Task 4.1 replaces this with the batch loop).
+# ---- audit ----
 
-    The batch is the first excerpt group (one RECENT CONVERSATION per call), cut to the
-    size budgets; files left out stay claimed and are released by the caller. Returns
-    the number of findings stored, or a string when it has already logged the check's
-    outcome (runner error, unusable reply).
+
+def make_batches(
+    items: list[OwedItem], per_file: int = WRITTEN_FILE_BUDGET, total: int = WRITTEN_BUDGET
+) -> list[list[OwedItem]]:
+    """Split owed items into runner calls: one excerpt source per call, each call within ``total``.
+
+    Items are grouped by ``excerpt.transcript`` (no excerpt is a group of its own), since
+    one call carries one RECENT CONVERSATION; each group is then packed in order. A file
+    counts ``min(size, per_file)``: its bytes bound its characters, and a longer file is
+    cut to ``per_file``. No file is hidden: one that does not fit starts the next batch.
     """
-    groups: dict[str | None, list[tuple[str, str]]] = {}
-    for key, item in st.items.items():
-        if key in st.claims:
-            groups.setdefault(item.excerpt.transcript if item.excerpt else None, []).append(key)
-    if not groups:
-        return 0
-    keys = next(iter(groups.values()))
-    used = 0
-    batch: list[tuple[tuple[str, str], DiskFile, str, bool]] = []  # key, version read, body, cut
-    read_at = ctx.rt.wall()
-    for key in keys:
-        if WRITTEN_BUDGET - used <= 0:
+    groups: dict[str | None, list[OwedItem]] = {}
+    for it in items:
+        groups.setdefault(it.excerpt.transcript if it.excerpt is not None else None, []).append(it)
+    batches: list[list[OwedItem]] = []
+    for group in groups.values():
+        cur: list[OwedItem] = []
+        used = 0
+        for it in group:
+            cost = min(max(it.size, 0), per_file)
+            if cur and used + cost > total:
+                batches.append(cur)
+                cur, used = [], 0
+            cur.append(it)
+            used += cost
+        if cur:
+            batches.append(cur)
+    return batches
+
+
+@dataclass
+class AuditOutcome:
+    """What ``audit_batches`` did: versions judged, findings stored, failed runner calls,
+    versions logged ``owed``; ``calls`` made, and ``no_time`` when work was left because no
+    call could start above ``HAIKU_FLOOR``."""
+
+    judged: int = 0
+    findings: int = 0
+    failed_calls: int = 0
+    owed_logged: int = 0
+    calls: int = 0
+    no_time: bool = False
+
+
+# One item of a batch being committed: the item, the version whose bytes were sent, whether
+# it was cut to the per-file budget, and the findings to store with the verdict.
+_Row = tuple[OwedItem, DiskFile, bool, list["StoredFinding"]]
+
+
+def _floor_holds(ctx: CheckContext) -> bool:
+    """True while a runner call may still start: at least ``HAIKU_FLOOR`` seconds remain."""
+    return ctx.rt.mono() <= ctx.deadline - HAIKU_FLOOR
+
+
+def _clean_stored(f: StoredFinding) -> dict | None:
+    """A stored finding's body, cleaned again (G9) with the categories its source may use."""
+    cats = {"haiku": HAIKU_CATEGORIES, "index": (INDEX_CATEGORY,), "hook": (INDEX_CATEGORY,) + HOOK_CATEGORIES}
+    return _clean_finding(f.body, cats.get(f.source, HAIKU_CATEGORIES))
+
+
+def _prior_findings(e: FileEntry) -> list[dict]:
+    """The PREVIOUS FINDINGS for an audit of ``e``'s file: findings on its judged version
+    that were shown to Claude (``issued``). Findings never shown are left out: the
+    assistant cannot have answered them, and the prompt says it has."""
+    if e.judged is None:
+        return []
+    out = []
+    for f in e.findings:
+        if f.hash == e.judged.hash and f.delivery == "issued":
+            body = _clean_stored(f)
+            if body is not None:
+                out.append(body)
+    return out
+
+
+def _settled_in(st: CheckState, folder: str) -> Callable[[FileEntry, DiskFile], bool]:
+    """The binding-rule test (``settled_for``) for ``folder``, with this session's evidence."""
+    tf = st.touched.get(folder)
+    return lambda entry, disk: settled_for(entry, disk, tf, st.first_ts)
+
+
+def _hook_finding(ctx: CheckContext, h: str, body: dict, at: float) -> StoredFinding | None:
+    """A ``pending`` finding written by the hook itself, owned by this (session, agent)."""
+    cleaned = _clean_finding(body, (INDEX_CATEGORY,) + HOOK_CATEGORIES)
+    if cleaned is None:
+        return None
+    return StoredFinding(
+        key=secrets.token_hex(6), hash=h, source="hook", body=cleaned, delivery="pending",
+        owner_session=ctx.session_id, owner_agent=ctx.agent_id or "main", raised_at=at,
+    )
+
+
+def _ledger_hold[T](ctx: CheckContext, folder: str, fn: Callable[[Ledger], T], missing: Callable[[], T]) -> T:
+    """``update_ledger`` for the audit steps: a lost ledger gives ``missing()``; a corrupt
+    one is moved aside and logged (review N4), and also gives ``missing()``."""
+    try:
+        return update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=missing)
+    except CorruptState:
+        _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
+        _log(ctx, f"ledger corrupt:{folder}")
+        return missing()
+
+
+def audit_batches(
+    ctx: CheckContext,
+    claims: dict[tuple[str, str], Claim],
+    items: list[OwedItem],
+    poll: Iterable[OwedItem] = (),
+) -> AuditOutcome:
+    """Spec §3 steps 3, 4 and 5: audit this check's claimed files in batches, then poll
+    files under another process's claim.
+
+    ``claims`` must be ``ctx.state.claims`` (the claims on ``items``). While a runner call
+    can still start above ``HAIKU_FLOOR``, the next batch is read, sent and committed
+    (``_audit_batch``). A file changed since its claim is re-claimed and requeued (4c).
+    A failed batch of several files is retried one file at a time; after
+    ``MAX_FAILED_CALLS`` failed calls in a row no more calls are made (4a). When the
+    batches run out, ``poll`` items are tried every ``CLAIM_POLL`` seconds and audited
+    once claimed (step 5). Whatever is left is released and logged ``owed:<hash8>``.
+    """
+    st = ctx.state
+    out = AuditOutcome()
+    queue: deque[list[OwedItem]] = deque(make_batches(items))
+    waiting = list(poll)
+    reclaims: dict[tuple[str, str], int] = {}
+    failed_in_a_row = 0
+    while failed_in_a_row < MAX_FAILED_CALLS:
+        if not queue:
+            if not waiting or not _floor_holds(ctx):
+                break
+            got = _claim_waiting(ctx, waiting, out)
+            if got:
+                queue.extend(make_batches(got))
+            elif waiting:
+                ctx.rt.sleep(CLAIM_POLL)
+            continue
+        if not _floor_holds(ctx):
+            out.no_time = out.calls == 0
             break
-        path = Path(key[0]) / key[1]
+        batch = [it for it in queue.popleft() if (it.folder, it.name) in claims]
+        if not batch:
+            continue
+        ok = _audit_batch(ctx, batch, queue, reclaims, out)
+        if ok is not None:
+            failed_in_a_row = 0 if ok else failed_in_a_row + 1
+    left = [st.items[k] for k in list(claims)]
+    _release(ctx, st, list(claims))
+    for it in left + waiting:
+        _log_owed(ctx, st, it.hash)
+        out.owed_logged += 1
+    return out
+
+
+def _claim_waiting(ctx: CheckContext, waiting: list[OwedItem], out: AuditOutcome) -> list[OwedItem]:
+    """Step 5: try to claim each file another process held (``claim_fresh``, one ledger hold
+    per folder). Returns the items claimed now; ``waiting`` keeps those still held
+    elsewhere. A file settled meanwhile, gone, or already claimed by this check is dropped.
+    """
+    st = ctx.state
+    got: list[OwedItem] = []
+    by_folder: dict[str, list[OwedItem]] = {}
+    for it in waiting:
+        by_folder.setdefault(it.folder, []).append(it)
+    waiting.clear()
+    for folder, its in by_folder.items():
+        settled = _settled_in(st, folder)
+
+        def fn(led: Ledger, its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, list[dict]]]:
+            """Claim what can be claimed now, by the disk's current version."""
+            res: list[tuple[OwedItem, ClaimOutcome | None, list[dict]]] = []
+            now = ctx.rt.wall()
+            for it in its:
+                if (folder, it.name) in st.claims:
+                    res.append((it, None, []))  # already this check's (review of PR 2)
+                    continue
+                e = led.files.get(it.name)
+                prev = _prior_findings(e) if e is not None else []
+                o = claim_fresh(led, Path(folder), it.name, ctx.holder, now, ctx.rt.pid_exists, settled)
+                if o.status == "unreadable":
+                    led.files.setdefault(it.name, FileEntry()).fails += 1
+                res.append((it, o, prev))
+            return res
+
+        def lost(its: list[OwedItem] = its) -> list[tuple[OwedItem, ClaimOutcome | None, list[dict]]]:
+            """The ledger is gone: nothing can be claimed here; the next Stop sees first sight."""
+            return [(it, ClaimOutcome("gone", DiskFile(it.name, it.hash, it.mtime, it.size)), []) for it in its]
+
+        for it, o, prev in _ledger_hold(ctx, folder, fn, lost):
+            key = (folder, it.name)
+            if o is None:
+                continue
+            if o.status == "claimed" and o.claim is not None and o.disk.hash is not None:
+                st.claims[key] = o.claim
+                new = OwedItem(folder, it.name, o.disk.hash, o.disk.mtime, o.disk.size, it.excerpt)
+                st.items[key] = new
+                st.previous.setdefault(key, prev)
+                got.append(new)
+            elif o.status == "claimed_elsewhere" and o.disk.hash is not None:
+                waiting.append(OwedItem(folder, it.name, o.disk.hash, o.disk.mtime, o.disk.size, it.excerpt))
+            elif o.status == "unreadable":
+                _log(ctx, f"unreadable:{folder}/{it.name}")
+            elif o.status == "gone" and os.path.lexists(Path(folder) / it.name):
+                _log_owed(ctx, st, it.hash)  # its ledger was lost: first sight at the next Stop
+                out.owed_logged += 1
+    return got
+
+
+def _audit_batch(
+    ctx: CheckContext,
+    batch: list[OwedItem],
+    queue: deque[list[OwedItem]],
+    reclaims: dict[tuple[str, str], int],
+    out: AuditOutcome,
+) -> bool | None:
+    """Steps 3 and 4 for one batch: read, send, commit. Returns None if no call was made,
+    else whether the call gave a usable reply.
+
+    Each file's bytes are read once (hashed, then decoded from the same bytes). A file
+    whose bytes no longer match its claim is handled as changed (4c) and left out.
+    """
+    st = ctx.state
+    read_at = ctx.rt.wall()
+    rows: list[tuple[OwedItem, DiskFile, str]] = []
+    changed: list[tuple[str, str]] = []
+    for it in batch:
+        key = (it.folder, it.name)
         try:
-            disk, data = _read_bytes(path)
+            disk, data = _read_bytes(Path(it.folder) / it.name)
         except OSError:
-            _log(ctx, f"unreadable:{key[0]}/{key[1]}")
-            _release(ctx, st, [key])
+            _unreadable_mid_check(ctx, key)
             continue
         if disk.hash != st.claims[key].hash:
-            # Changed since the claim (step 4c's re-claim is Task 4.1's): leave it owed.
-            _log_owed(ctx, st, disk.hash or "")
-            _release(ctx, st, [key])
+            changed.append(key)
             continue
-        text = data.decode("utf-8", errors="replace")  # the same bytes that were hashed
-        cut = len(text) > WRITTEN_FILE_BUDGET
+        rows.append((it, disk, data.decode("utf-8", errors="replace")))
+    if changed:
+        _on_changed(ctx, changed, queue, reclaims, out)
+    if not rows:
+        return None
+    used = 0
+    shown: list[tuple[OwedItem, DiskFile, str, bool]] = []
+    written: dict[Path, str] = {}
+    for it, disk, text in rows:
         body = text[:WRITTEN_FILE_BUDGET]
-        if used + len(body) > WRITTEN_BUDGET:
-            continue  # does not fit this call: never cut to fit, it stays owed (no file hidden)
+        if shown and used + len(body) > WRITTEN_BUDGET:
+            queue.appendleft([it])  # never cut to fit: it gets a call of its own
+            continue
         used += len(body)
+        cut = len(text) > WRITTEN_FILE_BUDGET
         if cut:
             body += f"\n[truncated: only the first {WRITTEN_FILE_BUDGET} characters of this file are shown]"
-        batch.append((key, disk, body, cut))
-    if not batch:
-        return 0
-    paths = [Path(k[0]) / k[1] for k, *_ in batch]
-    written = {path: body for path, (_, _, body, _) in zip(paths, batch)}
+        written[Path(it.folder) / it.name] = body
+        shown.append((it, disk, text, cut))
+    paths = list(written)
     siblings: dict[Path, str] = {}
     listing: list[str] = []
     for folder in dict.fromkeys(path.parent for path in paths):
         remaining = SIBLINGS_BUDGET - sum(len(v) for v in siblings.values())
         siblings.update(read_siblings(folder, set(paths), remaining))
         listing.extend(str(f) for f in sorted(folder.glob("*.md")))
-    excerpt = st.items[batch[0][0]].excerpt
-    conversation = excerpt_text(excerpt, CONVERSATION_BUDGET)
-    # No excerpt means no conversation was shown, whatever the evidence said: an
-    # unreadable or empty transcript gives a verdict that must not bind (review N7).
+    conversation = excerpt_text(shown[0][0].excerpt, CONVERSATION_BUDGET)
+    # No conversation shown, whatever the evidence said: an unreadable or empty transcript
+    # gives a verdict that must not bind (review N7), and Haiku is told (decision G).
     no_excerpt = not conversation.strip()
-    prompt = build_prompt(written, siblings, listing, conversation, [], ctx.name)
+    previous = [f for it, *_ in shown for f in st.previous.get((it.folder, it.name), [])]
+    prompt = build_prompt(written, siblings, listing, NO_EXCERPT_NOTICE if no_excerpt else conversation,
+                          previous, ctx.name)
     timeout = min(CHILD_TIMEOUT, ctx.deadline - ctx.rt.mono())
     _checkpoint("before_runner")
+    out.calls += 1
+    failure: str | None = None
     try:
         reply = ctx.runner(prompt, ctx.state_dir, timeout)
     except Exception as exc:
-        _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
-        _log(ctx, f"error:{type(exc).__name__}")
-        return "error"
+        reply, failure = "", type(exc).__name__
     _checkpoint("after_runner")
-    haiku = parse_findings(reply)
+    haiku = parse_findings(reply) if failure is None else None
     if haiku is None:
-        # Never judged on an unusable reply (§3 step 4a; Task 4.2 adds the fails count).
-        _release(ctx, st, list(st.claims))
-        _log(ctx, "error:unparseable")
-        return "error"
+        out.failed_calls += 1
+        for it, disk, _, _ in shown:  # never judged on a failed call (interim until Task 4.2)
+            line = f"fail:{hash8(disk.hash or '')}:{failure}" if failure else f"unparseable:{hash8(disk.hash or '')}"
+            _release(ctx, st, [(it.folder, it.name)])
+            _log(ctx, line)
+            st.owed_left += 1
+        return False
     assigned = _match_findings(haiku, paths)
-    stored = 0
-    by_folder: dict[str, list[tuple[tuple[str, str], DiskFile, bool, list[StoredFinding]]]] = {}
-    for path, (key, disk, _, cut) in zip(paths, batch):
-        raw = [("index", f) for f in index_findings([path])] + [("haiku", f) for f in assigned[path]]
+    by_folder: dict[str, list[_Row]] = {}
+    for path, (it, disk, text, cut) in zip(paths, shown):
+        raw = [("index", f) for f in index_findings([path])]
         sfs = [
             StoredFinding(
                 key=secrets.token_hex(6), hash=disk.hash or "", source=src,  # type: ignore[arg-type]
                 body=f, delivery="pending", owner_session=ctx.session_id, owner_agent=ctx.agent_id or "main",
                 raised_at=read_at,
             )
-            for src, f in raw
+            for src, f in raw + [("haiku", f) for f in assigned[path]]
         ]
-        by_folder.setdefault(key[0], []).append((key, disk, cut, sfs))
-    for folder, rows in by_folder.items():
-
-        def fn(led: Ledger, rows: list = rows) -> list[tuple[str, bool, int]]:
-            """Commit each verdict of this folder (by nonce); a lost claim is released, not committed."""
-            res = []
-            for key, disk, cut, sfs in rows:
-                c = st.claims[key]
-                e = led.files.get(key[1])
-                ok = e is not None and commit_judged(e, c.nonce, disk, read_at, no_excerpt, cut, sfs)
-                if not ok and e is not None:
-                    release_claim(e, c.nonce)
-                res.append((disk.hash or "", ok, len(sfs)))
-            return res
-
-        def lost(rows: list = rows) -> list[tuple[str, bool, int]]:
-            """Every verdict of this folder superseded (its ledger is gone)."""
-            return [(r[1].hash or "", False, 0) for r in rows]
-
-        try:
-            results = update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=lost)
-        except CorruptState:
-            _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
-            _log(ctx, f"ledger corrupt:{folder}")
-            results = lost()
-        for key, *_ in rows:
-            st.claims.pop(key, None)
-        for h, ok, n in results:
-            if ok:
-                stored += n
-            else:
-                _log(ctx, f"superseded:{hash8(h)}")
+        if cut:
+            big = _hook_finding(ctx, disk.hash or "", {
+                "file": str(path), "category": "too-large",
+                "problem": TOO_LARGE_PROBLEM.format(n=WRITTEN_FILE_BUDGET, total=len(text)),
+                "suggestion": TOO_LARGE_SUGGESTION,
+            }, read_at)
+            if big is not None:
+                sfs.insert(len(raw), big)
+        by_folder.setdefault(it.folder, []).append((it, disk, cut, sfs))
+    for folder, frows in by_folder.items():
+        _commit_rows(ctx, folder, frows, read_at, no_excerpt, queue, reclaims, out)
     _checkpoint("committed")
-    return stored
+    return True
+
+
+def _commit_rows(
+    ctx: CheckContext,
+    folder: str,
+    rows: list[_Row],
+    read_at: float,
+    no_excerpt: bool,
+    queue: deque[list[OwedItem]],
+    reclaims: dict[tuple[str, str], int],
+    out: AuditOutcome,
+) -> None:
+    """Step 4 for one folder's files, in one ledger hold: commit each verdict by nonce (4b),
+    unless the file changed during the call (4c: re-claim or give up)."""
+    st = ctx.state
+    settled = _settled_in(st, folder)
+
+    def fn(led: Ledger) -> list[tuple]:
+        """Commit, or handle the change, per file; return what happened to each."""
+        res: list[tuple] = []
+        now = ctx.rt.wall()
+        for it, disk, cut, sfs in rows:
+            key = (folder, it.name)
+            c = st.claims[key]
+            e = led.files.get(it.name)
+            cur = file_version(Path(folder) / it.name)
+            if e is not None and cur.hash != disk.hash:
+                res.append(_changed_locked(ctx, led, key, c, cur, reclaims, settled, now))
+            elif e is not None and commit_judged(e, c.nonce, disk, read_at, no_excerpt, cut, sfs):
+                res.append(("committed", key, sfs))
+            else:
+                if e is not None:
+                    release_claim(e, c.nonce)
+                res.append(("superseded", key, disk.hash or ""))
+        return res
+
+    def lost() -> list[tuple]:
+        """Every verdict of this folder superseded (its ledger is gone)."""
+        return [("superseded", (folder, it.name), disk.hash or "") for it, disk, *_ in rows]
+
+    _apply_results(ctx, _ledger_hold(ctx, folder, fn, lost), queue, out)
+
+
+def _changed_locked(
+    ctx: CheckContext,
+    led: Ledger,
+    key: tuple[str, str],
+    old: Claim,
+    cur: DiskFile,
+    reclaims: dict[tuple[str, str], int],
+    settled: Callable[[FileEntry, DiskFile], bool],
+    now: float,
+) -> tuple:
+    """Step 4c under the ledger lock: the file no longer hashes to ``old``'s claim.
+
+    Re-claim it through ``claim_fresh`` (new nonce, same ``expires``) and requeue it, at
+    most ``MAX_RECLAIMS`` times per file per check and only while the floor holds; else
+    release and leave it owed. If the new version is settled or under another live
+    claim, release and drop it: someone else has it.
+    """
+    folder, name = key
+    e = led.files.get(name)
+    if reclaims.get(key, 0) >= MAX_RECLAIMS or not _floor_holds(ctx):
+        if e is not None:
+            release_claim(e, old.nonce)
+        return ("owed", key, cur.hash or old.hash)
+    o = claim_fresh(led, Path(folder), name, ctx.holder, now, ctx.rt.pid_exists, settled)
+    if o.status == "claimed":
+        reclaims[key] = reclaims.get(key, 0) + 1
+        return ("requeue", key, o)
+    if e is not None:
+        release_claim(e, old.nonce)
+    if o.status == "unreadable":
+        led.files.setdefault(name, FileEntry()).fails += 1
+        return ("unreadable", key)
+    return ("dropped", key)
+
+
+def _on_changed(
+    ctx: CheckContext,
+    keys: list[tuple[str, str]],
+    queue: deque[list[OwedItem]],
+    reclaims: dict[tuple[str, str], int],
+    out: AuditOutcome,
+) -> None:
+    """Step 3's "treat the file as changed": 4c for files whose bytes differ from their claim."""
+    st = ctx.state
+    by_folder: dict[str, list[tuple[str, str]]] = {}
+    for key in keys:
+        by_folder.setdefault(key[0], []).append(key)
+    for folder, fkeys in by_folder.items():
+        settled = _settled_in(st, folder)
+
+        def fn(led: Ledger, fkeys: list[tuple[str, str]] = fkeys) -> list[tuple]:
+            """Re-claim or give up on each changed file."""
+            now = ctx.rt.wall()
+            return [
+                _changed_locked(ctx, led, k, st.claims[k], file_version(Path(folder) / k[1]), reclaims, settled, now)
+                for k in fkeys
+            ]
+
+        def lost(fkeys: list[tuple[str, str]] = fkeys) -> list[tuple]:
+            """The ledger is gone: leave each file owed."""
+            return [("owed", k, st.claims[k].hash) for k in fkeys]
+
+        _apply_results(ctx, _ledger_hold(ctx, folder, fn, lost), queue, out)
+
+
+def _apply_results(ctx: CheckContext, results: list[tuple], queue: deque[list[OwedItem]], out: AuditOutcome) -> None:
+    """Act, outside the lock, on what a commit or change hold did with each file."""
+    st = ctx.state
+    for r in results:
+        kind, key = r[0], r[1]
+        if kind == "requeue":
+            o: ClaimOutcome = r[2]
+            assert o.claim is not None and o.disk.hash is not None
+            st.claims[key] = o.claim
+            st.items[key] = dataclasses.replace(st.items[key], hash=o.disk.hash, mtime=o.disk.mtime, size=o.disk.size)
+            queue.append([st.items[key]])
+            continue
+        st.claims.pop(key, None)
+        if kind == "committed":
+            out.judged += 1
+            out.findings += len(r[2])
+            st.committed += [(key[0], key[1], f.key) for f in r[2]]
+        elif kind == "superseded":
+            _log(ctx, f"superseded:{hash8(r[2])}")
+        elif kind == "owed":
+            _log_owed(ctx, st, r[2])
+            out.owed_logged += 1
+        elif kind == "unreadable":
+            _log(ctx, f"unreadable:{key[0]}/{key[1]}")
+
+
+def _unreadable_mid_check(ctx: CheckContext, key: tuple[str, str]) -> None:
+    """A claimed file could not be read for its batch: ``fails += 1``, release, log; the check goes on."""
+    st = ctx.state
+    c = st.claims.pop(key)
+
+    def fn(led: Ledger) -> None:
+        """Count the failure and release this check's claim."""
+        e = led.files.get(key[1])
+        if e is not None:
+            e.fails += 1
+            release_claim(e, c.nonce)
+
+    _ledger_hold(ctx, key[0], fn, lambda: None)
+    _log(ctx, f"unreadable:{key[0]}/{key[1]}")
 
 
 def main(

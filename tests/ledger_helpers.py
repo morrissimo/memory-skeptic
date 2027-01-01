@@ -278,6 +278,14 @@ class ScriptedRunner:
         """The prompts that audited a file named ``name``."""
         return [p for p in self.prompts if any(Path(f).name == name for f in prompt_files(p))]
 
+    def on_call(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` at the start of every later call (e.g. to edit a file mid-audit)."""
+        self.hook = fn
+
+    def fail_always(self, exc: BaseException | None = None) -> None:
+        """Make every later call raise ``exc`` (a RuntimeError by default)."""
+        self.exc = exc if exc is not None else RuntimeError("claude died")
+
     def __call__(self, prompt: str, cwd: Path, timeout: float) -> str:
         """Record the call, then reply (or raise) as scripted."""
         self.prompts.append(prompt)

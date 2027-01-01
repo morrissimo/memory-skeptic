@@ -75,8 +75,10 @@ def test_hook_driver_exercises_overlap_and_judges(tmp_path):
         overlaps += d.max_in_flight > 1
     assert calls > 20 and overlaps >= 3
     assert any(e.startswith("runner_fail s") for e in events)
-    for prefix in ("deferred:", "unclaimed:", "owed:", "stored:", "error:ScriptedFailure"):
+    # (PR 4: no "owed:" here any more; the batch loop and polling finish the work in one Stop.)
+    for prefix in ("deferred:", "unclaimed:", "stored:"):
         assert any(line.startswith(prefix) for line in log), prefix
+    assert any(line.startswith("fail:") and line.endswith(":ScriptedFailure") for line in log)
 
 
 def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
