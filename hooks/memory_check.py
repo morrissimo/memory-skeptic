@@ -3466,10 +3466,8 @@ def parse_audit_reply(text: str) -> list[dict] | None:
     ``parse_findings`` itself is shared with the v0.3.0 path and stays as it is.
     """
     found = parse_findings(text)
-    if found:
-        return found
-    data = _reply_object(text)
-    if found is None or data is None or data["issues"]:
+    # ``found == []`` means the reply object exists and its ``issues`` is a list.
+    if found == [] and (_reply_object(text) or {}).get("issues"):
         return None
     return found
 
