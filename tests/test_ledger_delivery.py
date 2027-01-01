@@ -116,6 +116,25 @@ def test_pending_dropped_when_hash_moved(ew, monkeypatch):  # case 10
     assert r.code == 0 and ew.entry("a.md").findings == [] and ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
 
 
+def test_revert_after_an_undelivered_finding_dropped_as_stale_is_reaudited(ew, monkeypatch):  # review S4 (A5)
+    # V1 judged with a pending finding; edit to V2 drops it as stale, and V2's audit
+    # fails. A revert to V1 must be audited again, not settled by V1's old verdict
+    # with its finding gone (the stale-finding contract clears ``judged``).
+    pending_by_a_dead_check(ew, monkeypatch)
+    v1 = ew.path("a.md").read_text()
+    ew.write_tool("s1", "a.md")
+    ew.runner.fail_always()
+    assert ew.stop("s1").code == 0
+    e = ew.entry("a.md")
+    assert e.findings == [] and e.judged is None
+    ew.runner.exc = None
+    ew.write_tool("s1", "a.md", v1)
+    calls = ew.runner.calls
+    r = ew.stop("s1")
+    assert ew.runner.calls == calls + 1 and r.code == 2 and "[overclaim] said once" in r.err
+    assert ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
+
+
 def test_edit_between_commit_and_delivery_is_not_delivered(ew, monkeypatch):
     real = memory_check._checkpoint
 

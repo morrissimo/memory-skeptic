@@ -314,9 +314,10 @@ def test_cleanup_waits_at_most_cleanup_lock_wait(ew, monkeypatch):  # review of 
         assert ew.stop("s1").code == 0
     finally:
         os.close(held[0])
-    # The ledger lock is busy: the revert gives up after CLEANUP_LOCK_WAIT, not 5 s; the
-    # session lock is free, so the wake is still given back.
-    assert ew.rt.slept - before <= memory_check.CLEANUP_LOCK_WAIT + 0.5
+    # The ledger lock is busy: the revert gives up after 1 s (CLEANUP_LOCK_WAIT), not 5 s;
+    # the session lock is free, so the wake is still given back. A literal, so that a
+    # change to the constant fails here (review S4, mutant T7).
+    assert ew.rt.slept - before <= 1.0 + 0.5
     assert ew.session("s1").wakes == 0 and ew.log()[-1] == "killed:SIGTERM"
     assert ew.entry("a.md").findings[0].delivery == "issued"  # left issued: hole 2, best effort
 
