@@ -158,6 +158,22 @@ def is_genuine_prompt(record: dict) -> bool:
     return False
 
 
+# Who, besides the person, may send a prompt that resets the wake-up count (decision C).
+# A "task-notification" (how the hook's own wake-up comes back) never resets it.
+WAKE_RESET_KINDS = ("coordinator", "peer")
+
+
+def is_wake_reset(record: dict) -> bool:
+    """True if the record starts a new round of wake-ups: a prompt the person typed
+    (``is_genuine_prompt``), or the same shape of prompt from a coordinator or a peer agent."""
+    if is_genuine_prompt(record):
+        return True
+    origin = record.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") not in WAKE_RESET_KINDS:
+        return False
+    return is_genuine_prompt({**record, "origin": {"kind": "human"}})
+
+
 def current_turn(records: list[dict]) -> tuple[str | None, list[dict]]:
     """Split off the current turn: (uuid of the last genuine prompt, records after it).
 
@@ -785,6 +801,52 @@ def format_reason(
         )
     lines.append(_with_name(closing, name))
     return "\n".join(lines)
+
+
+# Labels on a wake-up from the ledger engine (Task 4.3; wording for approval).
+REDELIVERED_PREFIX = "(raised earlier, not shown until now) "
+LAST_ROUND_LINE = (
+    "This is the last automatic round. Further findings will be stored and shown after {user_name}'s next message."
+)
+# The order findings are shown in: the hook's own index check, then the hook's other
+# findings, then Haiku's.
+SOURCE_ORDER = {"index": 0, "hook": 1, "haiku": 2}
+
+
+def _clean_stored(f: "StoredFinding") -> dict | None:
+    """A stored finding's body, cleaned again (G9) with the categories its source may use."""
+    cats = {"haiku": HAIKU_CATEGORIES, "index": (INDEX_CATEGORY,), "hook": (INDEX_CATEGORY,) + HOOK_CATEGORIES}
+    return _clean_finding(f.body, cats.get(f.source, HAIKU_CATEGORIES))
+
+
+def format_wake(
+    findings: list["StoredFinding"], wake_no: int, is_subagent: bool, name: str, omitted: int, check_started: float
+) -> str:
+    """The wake-up text for stored findings: ``format_reason``'s body, plus two labels.
+
+    A finding raised before this check started (``raised_at < check_started``) was
+    stored by an earlier check and not shown then; its line says so. On the last
+    automatic round (``wake_no == MAX_ROUNDS``), the line before the closing line says
+    that later findings wait for the person's next message. Bodies are cleaned again
+    (G9): the ledger is a file anyone with the user's rights can edit.
+    """
+    shown: list[tuple[StoredFinding, dict]] = []
+    for f in findings:
+        body = _clean_stored(f)
+        if body is not None:
+            shown.append((f, body))
+    lines = format_reason([b for _, b in shown], wake_no, is_subagent, name, omitted).split("\n")
+    for i, (f, _) in enumerate(shown):
+        if f.raised_at < check_started:
+            lines[2 + i] = "- " + REDELIVERED_PREFIX + lines[2 + i][2:]
+    if wake_no >= MAX_ROUNDS:
+        lines.insert(len(lines) - 1, _with_name(LAST_ROUND_LINE, name))
+    return "\n".join(lines)
+
+
+def retest_index(f: "StoredFinding", path: Path) -> bool:
+    """True if the index check still raises ``f``'s problem for ``path`` (§3 step 6)."""
+    return any(g.get("problem") == f.body.get("problem") for g in index_findings([path]))
 
 
 CHILD_TIMEOUT = 90
@@ -1705,11 +1767,15 @@ def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEnt
     A finding is about the version it was raised on (``f.hash``). Normally that is the
     judged version, but a hook finding about a version that could not be audited (Task
     4.2) has no judged record, so the test is the finding's own hash against the disk.
+    ``unresolved`` findings (stored at the wake cap) are deliverable again once the
+    effective wake count is below the cap, that is after a reset (§3 step 7).
     """
     for f in entry.findings:
         if f.hash != disk_hash:
             d.stale_findings.append((folder, name, f.key))
-        elif f.delivery == "pending" and (f.owner_session, f.owner_agent) == (inp.session, inp.agent):
+        elif (f.owner_session, f.owner_agent) != (inp.session, inp.agent):
+            continue
+        elif f.delivery == "pending" or (f.delivery == "unresolved" and inp.wakes < MAX_ROUNDS):
             d.deliverable.append((folder, name, f.key))
 
 
@@ -1863,16 +1929,21 @@ def update_ledger[T](
 
 
 def update_session[T](
-    state_dir: Path, session_id: str, agent_id: str | None, fn: Callable[[SessionRec], T], rt: Runtime
+    state_dir: Path,
+    session_id: str,
+    agent_id: str | None,
+    fn: Callable[[SessionRec], T],
+    rt: Runtime,
+    wait: float = SHORT_LOCK_WAIT,
 ) -> T:
     """Read-modify-write one (session, agent) record under its lock; return ``fn``'s result.
 
     A missing record starts empty. If ``fn`` raises, nothing is saved. Raises
     ``CorruptState``, ``LockBusy`` and ``OSError`` as ``update_ledger`` does; callers
-    must catch them (G3).
+    must catch them (G3). ``wait`` is the lock wait (shorter on the termination path).
     """
     path = session_path(state_dir, session_id, agent_id)
-    with short_lock(lock_for(path), rt):
+    with short_lock(lock_for(path), rt, wait):
         data = load_state(path)
         rec = SessionRec(session_id, agent_id or "main") if data is None else SessionRec.from_json(data)
         result = fn(rec)
@@ -2831,14 +2902,22 @@ def _keep_filter(mf: MemoryFolders) -> Callable[[bytes], bool]:
 
     A line can only hit through a string ``match_string`` would look at, or a ``cwd``
     inside a folder (whose path holds the folder's name), so the needles are
-    ``_needles`` in plain and JSON-escaped form.
+    ``_needles`` in plain and JSON-escaped form. ``user`` lines that are not tool
+    results are kept too: they may be prompts that reset the wake count (decision C).
     """
     needles: set[bytes] = set()
     for n in _needles(mf):
         needles.add(n.encode("utf-8"))
         needles.add(json.dumps(n)[1:-1].encode("ascii"))
     tup = tuple(needles)
-    return lambda line: any(n in line for n in tup)
+
+    def keep(line: bytes) -> bool:
+        """A possible hit, or a possible prompt."""
+        if any(n in line for n in tup):
+            return True
+        return (b'"type":"user"' in line or b'"type": "user"' in line) and b'"tool_result"' not in line
+
+    return keep
 
 
 def _log(ctx: CheckContext, outcome: str) -> None:
@@ -2928,6 +3007,14 @@ class _Pass:
     decision: Decision
     corrupt: list[LedgerFile]  # corrupt ledgers seen (covered folders first)
     partial: bool = False
+    # The end offset of the scan's last wake-reset record (``is_wake_reset``), or None.
+    reset_end: int | None = None
+
+
+def _reset_end(scan: ScanResult) -> int | None:
+    """Where the scan's last wake-reset record ends (its ``ends`` offset), or None."""
+    ends = [scan.ends[i] for i, r in enumerate(scan.records) if is_wake_reset(r)]
+    return ends[-1] if ends else None
 
 
 def _min_ts(*values: float | None) -> float | None:
@@ -2972,8 +3059,10 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
     first_ts = _min_ts(sess.first_ts, scan.first_ts)
     if first_ts is None:
         first_ts = _min_ts(*(_parse_ts(r) for r in scan.records))
+    reset_end = _reset_end(scan)
     if partial:
-        return _Pass(mf, scan, new_ev, touched, added, first_ts, [], Decision(), [], partial=True)
+        return _Pass(mf, scan, new_ev, touched, added, first_ts, [], Decision(), [], partial=True,
+                     reset_end=reset_end)
     covered = [str(f) for f in (mf.home, mf.extra) if f is not None] + list(touched)
     ledgers: dict[str, Ledger | None] = {}
     corrupt: list[LedgerFile] = []
@@ -3004,11 +3093,13 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
             deferral_cache[key] = writer_elsewhere(Path(folder), name, mtime, ctx.transcript, mf, ctx.env, wall)
         return deferral_cache[key]
 
+    # The effective wake count: 0 when the delta holds a reset (decision C); step 2 stores it.
+    wakes = 0 if reset_end is not None else sess.wakes
     decision = decide(DecideInput(
         session=ctx.session_id, agent=agent, now=wall, folders=views, touched=touched, first_ts=first_ts,
-        wakes=sess.wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
+        wakes=wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
     ))
-    return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt)
+    return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt, reset_end=reset_end)
 
 
 def _read_session(ctx: CheckContext) -> SessionRec | None:
@@ -3105,12 +3196,13 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     # ---- steps 3–5: audit in batches, re-claim changed files, poll others' claims ----
     st.touched, st.first_ts = p.touched, p.first_ts
     audit = audit_batches(ctx, st.claims, [st.items[k] for k in st.claims], poll=poll)
-    if st.outcome is None and st.committed:
-        st.outcome = f"stored:{len(st.committed)}"
+
+    # ---- steps 6–7: deliver (or store at the cap) ----
+    code = deliver(ctx, d.deliverable + st.committed)
     if st.outcome is None:
         st.outcome = "no time" if audit.no_time else (f"left:{st.owed_left}" if st.owed_left else "clean")
     _log(ctx, st.outcome)
-    return 0
+    return code
 
 
 def _folders_with_work(p: _Pass) -> list[str]:
@@ -3215,10 +3307,16 @@ def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning:
     The offset only moves forward, unless the scan restarted at 0 (``rescanned``) or
     ``force`` (a partial scan: its evidence up to there is merged, so the next Stop
     continues from it). ``rescanning`` is stored as ``SessionRec.rescanning``.
+
+    A wake reset in the scan sets ``wakes = 0`` (decision C), but only if the stored
+    offset has not already passed it: a Stop that overlapped this one and recorded its
+    position first has applied the same reset, and may have taken a wake since.
     """
 
     def fn(rec: SessionRec) -> None:
         """Merge and move the position in the locked record."""
+        if p.reset_end is not None and (p.scan.rescanned or rec.offset < p.reset_end):
+            rec.wakes = 0
         merge_touched(rec.touched, p.new_ev)
         if force or p.scan.rescanned or p.scan.offset >= rec.offset:
             rec.offset, rec.anchor = p.scan.offset, p.scan.anchor
@@ -3310,12 +3408,6 @@ _Row = tuple[OwedItem, DiskFile, bool, list["StoredFinding"]]
 def _floor_holds(ctx: CheckContext) -> bool:
     """True while a runner call may still start: at least ``HAIKU_FLOOR`` seconds remain."""
     return ctx.rt.mono() <= ctx.deadline - HAIKU_FLOOR
-
-
-def _clean_stored(f: StoredFinding) -> dict | None:
-    """A stored finding's body, cleaned again (G9) with the categories its source may use."""
-    cats = {"haiku": HAIKU_CATEGORIES, "index": (INDEX_CATEGORY,), "hook": (INDEX_CATEGORY,) + HOOK_CATEGORIES}
-    return _clean_finding(f.body, cats.get(f.source, HAIKU_CATEGORIES))
 
 
 def _prior_findings(e: FileEntry) -> list[dict]:
@@ -3759,6 +3851,168 @@ def _record_failure(ctx: CheckContext, key: tuple[str, str], disk: DiskFile, lin
     st.owed_left += 1
     if added is not None:
         st.committed.append((key[0], key[1], added.key))
+
+
+# ---- delivery (§3 steps 6 and 7) ----
+
+
+def _delivery_rows(
+    ctx: CheckContext, candidates: list[tuple[str, str, str]]
+) -> tuple[list[tuple[str, str, StoredFinding]], list[tuple[str, str, str]]]:
+    """Read the candidates lock-free: (rows to deliver, in order; keys to drop).
+
+    A row is a finding still ``pending`` or ``unresolved``, owned by this (session,
+    agent), about the file's current version. A stored index finding the index check
+    no longer raises, or a body that cleans to nothing, is to be dropped (step 6).
+    """
+    agent = ctx.agent_id or "main"
+    rows: list[tuple[str, str, StoredFinding]] = []
+    drops: list[tuple[str, str, str]] = []
+    by_folder: dict[str, list[tuple[str, str]]] = {}
+    for folder, name, key in dict.fromkeys(candidates):
+        by_folder.setdefault(folder, []).append((name, key))
+    for folder, pairs in by_folder.items():
+        try:
+            data = load_state(ledger_path(ctx.state_dir, Path(folder)))
+            led = None if data is None else Ledger.from_json(data)
+        except CorruptState:
+            led = None  # the next check quarantines it
+        if led is None:
+            continue
+        hashes: dict[str, str | None] = {}
+        for name, key in pairs:
+            e = led.files.get(name)
+            f = next((x for x in e.findings if x.key == key), None) if e is not None else None
+            if f is None or f.delivery not in ("pending", "unresolved"):
+                continue
+            if (f.owner_session, f.owner_agent) != (ctx.session_id, agent):
+                continue
+            path = Path(folder) / name
+            if name not in hashes:
+                hashes[name] = file_version(path).hash
+            if hashes[name] != f.hash:
+                continue  # changed since: the next check drops it as stale
+            if (f.source == "index" and not retest_index(f, path)) or _clean_stored(f) is None:
+                drops.append((folder, name, key))
+                continue
+            rows.append((folder, name, f))
+    rows.sort(key=lambda r: (SOURCE_ORDER.get(r[2].source, 9), r[2].raised_at, r[2].key))
+    return rows, drops
+
+
+def _each_folder[T](
+    ctx: CheckContext, keys: Iterable[tuple[str, str, str]], fn: Callable[[Ledger, list[tuple[str, str]]], list[T]]
+) -> list[T]:
+    """Run ``fn`` under each folder's ledger lock with that folder's (name, key) pairs; collect results."""
+    by_folder: dict[str, list[tuple[str, str]]] = {}
+    for folder, name, key in keys:
+        by_folder.setdefault(folder, []).append((name, key))
+    out: list[T] = []
+    for folder, pairs in by_folder.items():
+        out += _ledger_hold(ctx, folder, lambda led, pairs=pairs: fn(led, pairs), list)
+    return out
+
+
+def _drop_locked(led: Ledger, drops: list[tuple[str, str]]) -> None:
+    """Remove the given findings if still undelivered (a retest drop, step 6)."""
+    for name, key in drops:
+        e = led.files.get(name)
+        if e is not None:
+            e.findings = [f for f in e.findings if not (f.key == key and f.delivery in ("pending", "unresolved"))]
+
+
+def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
+    """Steps 6 and 7: show this check's deliverable findings to Claude, at most once each.
+
+    Up to ``MAX_FINDINGS`` rows, index then hook then Haiku findings. Under the session
+    lock a wake-up is taken, unless ``wakes`` is at ``MAX_ROUNDS``: then (step 7) every
+    row goes ``pending`` → ``unresolved`` and nothing is shown. Under each ledger lock a
+    shown row goes ``pending``/``unresolved`` → ``issued`` only if it is still in that
+    state and about the file's current version (compare-and-set), with one ``id`` per
+    wake-up. If no row changed, another check delivered them: the wake is given back.
+    Sets ``ctx.state.outcome``; returns the exit code (2 for a Stop wake-up).
+    """
+    st = ctx.state
+    rows, drops = _delivery_rows(ctx, candidates)
+    if drops:
+        _each_folder(ctx, drops, lambda led, pairs: [_drop_locked(led, pairs)])
+    if not rows:
+        return 0
+    shown = rows[:MAX_FINDINGS]
+    omitted = len(rows) - len(shown)
+
+    def take(rec: SessionRec) -> int | None:
+        """Take a wake-up; None at the cap."""
+        if rec.wakes >= MAX_ROUNDS:
+            return None
+        rec.wakes += 1
+        return rec.wakes
+
+    wake_no = update_session(ctx.state_dir, ctx.session_id, ctx.agent_id, take, ctx.rt)
+    if wake_no is None:
+        keys = [(folder, name, f.key) for folder, name, f in rows]
+
+        def store(led: Ledger, pairs: list[tuple[str, str]]) -> list[str]:
+            """Step 7: ``pending`` → ``unresolved``."""
+            moved = []
+            for name, key in pairs:
+                e = led.files.get(name)
+                for f in e.findings if e is not None else []:
+                    if f.key == key and f.delivery == "pending":
+                        f.delivery = "unresolved"
+                        moved.append(key)
+            return moved
+
+        _each_folder(ctx, keys, store)
+        st.outcome = f"cap:{len(rows)} stored"
+        return 0
+    st.wake_taken = True
+    _checkpoint("wake_counted")
+    st.issued_id = secrets.token_hex(4)
+    at = ctx.rt.wall()
+
+    def issue(led: Ledger, pairs: list[tuple[str, str]]) -> list[tuple[str, str, StoredFinding]]:
+        """Compare-and-set: issue each row still undelivered and current."""
+        done = []
+        hashes: dict[str, str | None] = {}
+        for name, key in pairs:
+            e = led.files.get(name)
+            f = next((x for x in e.findings if x.key == key), None) if e is not None else None
+            if f is None or f.delivery not in ("pending", "unresolved"):
+                continue
+            if name not in hashes:
+                hashes[name] = file_version(Path(led.folder) / name).hash
+            if hashes[name] != f.hash:
+                continue
+            f.delivery, f.id, f.issued_at = "issued", st.issued_id, at
+            done.append((led.folder, name, dataclasses.replace(f)))
+        return done
+
+    issued = _each_folder(ctx, [(folder, name, f.key) for folder, name, f in shown], issue)
+    st.issued = [(folder, name, f.key) for folder, name, f in issued]
+    _checkpoint("issued")
+    if not issued:
+        # Lost the compare-and-set: give the wake back.
+        update_session(ctx.state_dir, ctx.session_id, ctx.agent_id,
+                       lambda rec: setattr(rec, "wakes", max(0, rec.wakes - 1)), ctx.rt)
+        st.wake_taken = False
+        st.outcome = "delivered:none"
+        return 0
+    order = {(folder, name, f.key): i for i, (folder, name, f) in enumerate(shown)}
+    issued.sort(key=lambda r: order[(r[0], r[1], r[2].key)])
+    text = format_wake([f for _, _, f in issued], wake_no, ctx.agent_id is not None, ctx.name, omitted,
+                       ctx.started_wall)
+    if ctx.agent_id is not None:
+        # A subagent's wake-up (PR 5): a block decision on stdout.
+        ctx.stdout.write(json.dumps({"decision": "block", "reason": text}) + "\n")
+        code = 0
+    else:
+        ctx.stderr.write(text + "\n")
+        code = 2
+    st.reason_written = True
+    _checkpoint("reason_written")
+    st.outcome = f"issues:{len(issued)}"
+    return code
 
 
 def main(

@@ -303,7 +303,7 @@ class ScriptedRunner:
             return self.raw
         if any(Path(p).name in self.unusable for p in prompt_files(prompt)):
             return "Sorry, I could not do that."
-        found =[{**f, "file": path} for path in prompt_files(prompt) for f in self.issues.get(Path(path).name, [])]
+        found = [{**f, "file": path} for path in prompt_files(prompt) for f in self.issues.get(Path(path).name, [])]
         return json.dumps({"issues": found})
 
 

@@ -76,7 +76,7 @@ def test_hook_driver_exercises_overlap_and_judges(tmp_path):
     assert calls > 20 and overlaps >= 3
     assert any(e.startswith("runner_fail s") for e in events)
     # (PR 4: no "owed:" here any more; the batch loop and polling finish the work in one Stop.)
-    for prefix in ("deferred:", "unclaimed:", "stored:"):
+    for prefix in ("deferred:", "unclaimed:", "issues:"):
         assert any(line.startswith(prefix) for line in log), prefix
     assert any(line.startswith("fail:") and line.endswith(":ScriptedFailure") for line in log)
 

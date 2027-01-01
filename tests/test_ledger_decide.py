@@ -2,6 +2,8 @@
 
 import pytest
 
+import memory_check
+
 from ledger_helpers import df, dinput, finding, ledger_with, view
 from memory_check import (
     Decision,
@@ -91,8 +93,12 @@ def test_deliverable_needs_matching_agent_and_pending():
         finding("k2", "h1", delivery="issued"),
         finding("k3", "h1", delivery="unresolved"),
     ])
-    assert decide(dinput(view("touched", [df("a.md", "h1")], led))).deliverable == []
-    assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag1")).deliverable == [("/m", "a.md", "k1")]
+    # At the wake cap (PR 4: below it, ``unresolved`` is deliverable again; see test_ledger_delivery).
+    capped = {"wakes": memory_check.MAX_ROUNDS}
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), **capped)).deliverable == []
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag1", **capped)).deliverable == [
+        ("/m", "a.md", "k1")
+    ]
 
 
 @pytest.mark.parametrize("delivery", ["pending", "issued", "unresolved"])

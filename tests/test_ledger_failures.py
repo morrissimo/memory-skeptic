@@ -37,9 +37,11 @@ def test_not_audited_finding_at_third_failure_and_retries_continue(ew):  # case 
     for n in range(1, FAILS_TO_REPORT):
         ew.stop("s1")
         assert ew.entry("a.md").fails == n and not_audited(ew, "a.md") == []
-    ew.stop("s1")
+    r = ew.stop("s1")
     [f] = not_audited(ew, "a.md")
-    assert f.source == "hook" and f.hash == sha(ew.path("a.md")) and f.delivery == "pending"
+    # Stored as a hook finding and delivered by the same Stop (Task 4.3).
+    assert f.source == "hook" and f.hash == sha(ew.path("a.md")) and f.delivery == "issued"
+    assert r.code == 2 and f"- {ew.path('a.md')} [not-audited] This version of the file could not be audited" in r.err
     assert f.body == {
         "file": str(ew.path("a.md")),
         "category": "not-audited",

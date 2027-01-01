@@ -19,7 +19,7 @@ from memory_check import (
     save_state,
 )
 
-OUTCOMES = ("clean", "left:", "stored:", "no time", "error:", "killed:", "session corrupt")
+OUTCOMES = ("clean", "left:", "issues:", "cap:", "delivered:none", "no time", "error:", "killed:", "session corrupt")
 
 
 def sha(p) -> str:
@@ -57,15 +57,15 @@ def test_subagent_stop_ignores_switch_until_pr5(ew):
     assert r.code == 0 and ledger_files(ew) == [] and ew.runner.calls == 1  # the v0.3.0 path ran
 
 
-def test_switch_on_stores_and_never_exits_2(ew):
+def test_switch_on_stores_and_delivers(ew):  # PR 4: the switched path wakes Claude
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     r = ew.stop("s1")
-    assert (r.code, r.out, r.err) == (0, "", "")
+    assert r.code == 2 and r.out == "" and r.err.startswith("memory check (round 1/")
     [f] = ew.entry("a.md").findings
-    assert f.delivery == "pending" and f.source == "haiku" and f.hash == sha(ew.path("a.md"))
+    assert f.delivery == "issued" and f.source == "haiku" and f.hash == sha(ew.path("a.md"))
     assert (f.owner_session, f.owner_agent) == ("s1", "main") and f.body["file"] == str(ew.path("a.md"))
-    assert ew.log() == ["start", "stored:1"]
+    assert ew.log() == ["start", "issues:1"]
 
 
 # ---- step 1 ----
@@ -334,8 +334,8 @@ def test_index_findings_stored_with_haiku_findings(ew):
     ew.write_tool("s1", "zz.md")  # not in MEMORY.md
     ew.stop("s1")
     fs = ew.entry("zz.md").findings
-    assert sorted(f.source for f in fs) == ["haiku", "index"] and ew.log()[-1] == "stored:2"
-    assert all(f.delivery == "pending" for f in fs)
+    assert sorted(f.source for f in fs) == ["haiku", "index"] and ew.log()[-1] == "issues:2"
+    assert all(f.delivery == "issued" for f in fs)
 
 
 def test_findings_of_an_older_version_dropped_when_file_changes(ew):
@@ -486,21 +486,22 @@ def test_extra_memory_dir_is_covered(ew, tmp_path):
     assert ew.entry("n.md", folder=extra.resolve()).judged
 
 
-def test_findings_never_reach_stdout_or_stderr_in_this_pr(ew):
+def test_findings_go_to_stderr_once_never_stdout(ew):  # PR 4: a Stop wake-up is stderr + exit 2
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     r = ew.stop("s1")
     r2 = ew.stop("s1")
-    assert (r.out, r.err, r2.out, r2.err) == ("", "", "", "")
+    assert r.code == 2 and r.out == "" and "[overclaim]" in r.err
+    assert (r2.code, r2.out, r2.err) == (0, "", "")
 
 
-def test_pending_findings_keep_later_stops_busy_until_delivery_exists(ew):
-    # Documented PR 3 behaviour: `deliverable` is work, so the next Stop is not a no-op.
+def test_delivered_findings_leave_later_stops_silent(ew):
+    # PR 3 kept pending findings as work for every Stop; delivered ones are not work.
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     ew.stop("s1")
     ew.stop("s1")
-    assert ew.log() == ["start", "stored:1", "start", "clean"] and ew.runner.calls == 1
+    assert ew.log() == ["start", "issues:1"] and ew.runner.calls == 1
 
 
 def test_state_files_owner_only(ew):

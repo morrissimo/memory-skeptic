@@ -738,11 +738,13 @@ def inv_g7(o: Observed) -> list[str]:
     return out
 
 
-def check_decision(world: World, session: str, agent: str, views: list[FolderView], d: Decision) -> list[str]:
+def check_decision(world: World, session: str, agent: str, views: list[FolderView], d: Decision,
+                   wakes: int = 0) -> list[str]:
     """Check ``deliverable`` and ``stale_findings`` against the world's current versions.
 
-    Independent of ``decide``: a finding is deliverable iff it is ``pending``, owned by
-    this (session, agent), and about the version now on disk; stale iff it is about a
+    Independent of ``decide``: a finding is deliverable iff it is ``pending`` (or
+    ``unresolved`` while ``wakes`` is below ``MAX_ROUNDS``, Task 4.3), owned by this
+    (session, agent), and about the version now on disk; stale iff it is about a
     version no longer on disk while the file still exists.
     """
     want_deliver, want_stale = set(), set()
@@ -754,7 +756,9 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
             for f in e.findings:
                 if f.hash != cur:
                     want_stale.add((v.folder, name, f.key))
-                elif f.delivery == "pending" and (f.owner_session, f.owner_agent) == (session, agent):
+                elif (f.owner_session, f.owner_agent) != (session, agent):
+                    continue
+                elif f.delivery == "pending" or (f.delivery == "unresolved" and wakes < memory_check.MAX_ROUNDS):
                     want_deliver.add((v.folder, name, f.key))
     out = []
     if set(d.deliverable) != want_deliver or len(d.deliverable) != len(want_deliver):

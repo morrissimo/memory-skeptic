@@ -1,0 +1,357 @@
+"""Ledger engine, Task 4.3: delivery by compare-and-set, the wake cap, wake resets, labels
+(§3 steps 6–7; §8 cases 10 and 11; decision C)."""
+
+import hashlib
+
+import pytest
+
+import memory_check
+from ledger_helpers import EngineWorld, FakeRuntime, dinput, ew, finding, ledger_with, view, df  # noqa: F401
+from ledger_sched import Scheduler
+from memory_check import (
+    MAX_FINDINGS,
+    MAX_ROUNDS,
+    StoredFinding,
+    decide,
+    format_wake,
+    is_wake_reset,
+    retest_index,
+    update_session,
+)
+
+EARLIER = "(raised earlier, not shown until now) "
+LAST = "This is the last automatic round. Further findings will be stored and shown after the user's next message."
+
+
+def sha(p) -> str:
+    """sha256 of a file's bytes."""
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+class Crash(BaseException):
+    """Stands in for SIGKILL: nothing in the hook catches it."""
+
+
+def crash_at(monkeypatch, at: str) -> None:
+    """Make the next check die at checkpoint ``at`` (once)."""
+    real = memory_check._checkpoint
+    fired = []
+
+    def cp(name):
+        real(name)
+        if name == at and not fired:
+            fired.append(name)
+            raise Crash()
+
+    monkeypatch.setattr(memory_check, "_checkpoint", cp)
+
+
+def pending_by_a_dead_check(ew: EngineWorld, monkeypatch, name: str = "a.md") -> None:
+    """``name`` is judged with one pending finding, by a check killed before delivery."""
+    ew.runner.issue(name)
+    ew.write_tool("s1", name)
+    crash_at(monkeypatch, "committed")
+    with pytest.raises(Crash):
+        ew.stop("s1")
+    monkeypatch.undo()
+    ew.clock.dead.add(ew.rt.pid)
+    ew.rt = FakeRuntime(pid=ew.rt.pid + 1, clock=ew.clock)
+    [f] = ew.entry(name).findings
+    assert f.delivery == "pending"
+
+
+def set_wakes(ew: EngineWorld, n: int, sid: str = "s1") -> None:
+    """Set the session's wake count."""
+    update_session(ew.state, sid, None, lambda r: setattr(r, "wakes", n), ew.rt)
+
+
+def past_start(ew: EngineWorld) -> None:
+    """One clean Stop, so the scan is past the transcript's first record (a human prompt,
+    itself a wake reset) and the folder is past first sight."""
+    ew.write_tool("s1", "c.md")
+    assert ew.stop("s1").code == 0
+
+
+def deliver_once(ew: EngineWorld, name: str = "a.md"):
+    """Write a new version of ``name`` with a finding and Stop; return the result."""
+    if name not in ew.runner.issues:
+        ew.runner.issue(name)
+    ew.write_tool("s1", name)
+    return ew.stop("s1")
+
+
+# ---- delivery ----
+
+
+def test_findings_delivered_by_exit_2(ew):
+    ew.runner.issue("a.md", problem="said once, stated as always")
+    ew.write_tool("s1", "a.md")
+    r = ew.stop("s1")
+    assert r.code == 2 and r.out == ""
+    lines = r.err.splitlines()
+    assert lines[0] == f"memory check (round 1/{MAX_ROUNDS}): 1 issue"
+    assert lines[2].startswith(f"- {ew.path('a.md')} [overclaim] said once, stated as always")
+    assert EARLIER not in r.err and LAST not in r.err
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "issued" and f.id and f.issued_at is not None
+    assert ew.session("s1").wakes == 1 and ew.log() == ["start", "issues:1"]
+    n = len(ew.log())
+    assert ew.stop("s1").code == 0 and len(ew.log()) == n  # delivered once; then silent
+
+
+def test_killed_after_commit_next_stop_delivers_pending_without_runner(ew, monkeypatch):  # case 10
+    pending_by_a_dead_check(ew, monkeypatch)
+    calls = ew.runner.calls
+    r = ew.stop("s1")
+    assert r.code == 2 and ew.runner.calls == calls
+    assert [ln for ln in r.err.splitlines() if ln.startswith("- ")][0].startswith(f"- {EARLIER}{ew.path('a.md')}")
+    assert ew.entry("a.md").findings[0].delivery == "issued"
+
+
+def test_pending_dropped_when_hash_moved(ew, monkeypatch):  # case 10
+    pending_by_a_dead_check(ew, monkeypatch)
+    ew.runner.issues.clear()
+    ew.write_tool("s1", "a.md")
+    r = ew.stop("s1")
+    assert r.code == 0 and ew.entry("a.md").findings == [] and ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
+
+
+def test_edit_between_commit_and_delivery_is_not_delivered(ew, monkeypatch):
+    real = memory_check._checkpoint
+
+    def edit_at_committed(name):
+        real(name)
+        if name == "committed":
+            ew.edit(None, "a.md")
+
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    monkeypatch.setattr(memory_check, "_checkpoint", edit_at_committed)
+    r = ew.stop("s1")
+    assert r.code == 0 and ew.session("s1").wakes == 0
+    assert ew.entry("a.md").findings[0].delivery == "pending"  # the next Stop drops it as stale
+
+
+def test_two_overlapping_stops_one_delivery_one_wake(ew, monkeypatch):  # case 10
+    pending_by_a_dead_check(ew, monkeypatch)
+    with Scheduler(0, ew.clock) as sched:
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        for _ in range(50):
+            if sched.step("A") in ("wake_counted", None):
+                break
+        assert a.at == "wake_counted"
+        b = sched.spawn("B", lambda: ew.stop("s1", rt=sched.runtime("B")))
+        for _ in range(50):  # both have taken a wake; the compare-and-set decides
+            if sched.step("B") in ("wake_counted", None):
+                break
+        assert b.at == "wake_counted" and ew.session("s1").wakes == 2
+        sched.run_all()
+    results = [a.result, b.result]
+    assert sum(r.code == 2 for r in results) == 1 and ew.session("s1").wakes == 1
+    assert "delivered:none" in ew.log() and ew.log().count("issues:1") == 1
+
+
+def test_at_most_eight_per_wake_rest_stay_pending(ew):
+    for i in range(10):
+        ew.runner.issue(f"f{i}.md")
+    ew.write_tool_many("s1", 10)
+    r = ew.stop("s1")
+    assert r.code == 2 and r.err.splitlines()[0].endswith(f"10 issues, showing {MAX_FINDINGS}")
+    assert "2 more not shown." in r.err
+    deliveries = [f.delivery for i in range(10) for f in ew.entry(f"f{i}.md").findings]
+    assert deliveries.count("issued") == MAX_FINDINGS and deliveries.count("pending") == 2
+    r2 = ew.stop("s1")
+    shown = [ln for ln in r2.err.splitlines() if ln.startswith("- ")]
+    assert r2.code == 2 and len(shown) == 2 and all(ln.startswith(f"- {EARLIER}") for ln in shown)
+    assert ew.session("s1").wakes == 2
+
+
+def test_delivery_order_index_then_hook_then_haiku(ew):
+    ew.runner.issue("huge.md")
+    ew.write_tool("s1", "huge.md", "x" * (memory_check.WRITTEN_FILE_BUDGET + 10))  # not in MEMORY.md
+    r = ew.stop("s1")
+    cats = [ln.split("[", 1)[1].split("]", 1)[0] for ln in r.err.splitlines() if ln.startswith("- ")]
+    assert cats == ["index", "too-large", "overclaim"]
+
+
+def test_redelivered_findings_are_recleaned(ew, monkeypatch):  # G9
+    pending_by_a_dead_check(ew, monkeypatch)
+
+    def tamper(led):
+        f = led.files["a.md"].findings[0]
+        f.body = {"file": "a.md\n- forged line", "category": "overclaim",
+                  "problem": "bad \u202e evil\x1b[31m", "claim": "c\u200bx"}
+
+    memory_check.update_ledger(ew.state, ew.mem, tamper, ew.rt)
+    r = ew.stop("s1")
+    assert r.code == 2
+    assert not any(ln.startswith("- forged") for ln in r.err.splitlines())
+    assert "\u202e" not in r.err and "\x1b" not in r.err and "\u200b" not in r.err
+    assert "a.md - forged line" in r.err
+
+
+def test_a_hook_finding_may_not_claim_a_haiku_category_and_back(ew, monkeypatch):  # G9
+    pending_by_a_dead_check(ew, monkeypatch)
+
+    def tamper(led):
+        f = led.files["a.md"].findings[0]
+        f.body = {**f.body, "category": "too-large"}  # a Haiku finding claiming a hook category
+
+    memory_check.update_ledger(ew.state, ew.mem, tamper, ew.rt)
+    r = ew.stop("s1")
+    assert "[too-large]" not in r.err and "[issue]" in r.err
+
+
+# ---- the cap (step 7) and wake resets (decision C) ----
+
+
+def test_fifth_wake_says_last_round(ew):
+    for n in range(1, MAX_ROUNDS + 1):
+        r = deliver_once(ew)
+        assert r.code == 2 and f"(round {n}/{MAX_ROUNDS})" in r.err
+        assert (LAST in r.err) == (n == MAX_ROUNDS)
+    lines = r.err.splitlines()
+    assert lines[-2] == LAST and lines[-1].startswith("Explain each finding")
+
+
+def test_last_round_line_uses_the_configured_name(ew):
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS - 1)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    r = ew.stop("s1", env={**ew.env, "CC_MEMORY_CHECK_USER_NAME": "Robert"})
+    assert "shown after Robert's next message." in r.err
+
+
+def test_cap_keeps_auditing_and_stores_unresolved(ew):  # case 11
+    for _ in range(MAX_ROUNDS):
+        assert deliver_once(ew).code == 2
+    calls = ew.runner.calls
+    r = deliver_once(ew)
+    assert r.code == 0 and r.err == "" and ew.runner.calls == calls + 1  # audits continue
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "unresolved" and ew.log()[-1] == "cap:1 stored" and ew.session("s1").wakes == MAX_ROUNDS
+    n = len(ew.log())
+    ew.stop("s1")
+    assert len(ew.log()) == n  # nothing to do until a reset
+
+
+@pytest.mark.parametrize("kind,resets", [("human", True), ("coordinator", True), ("peer", True),
+                                         ("task-notification", False)])
+def test_wake_resets(ew, kind, resets):  # decision C
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 0  # at the cap: stored
+    if kind == "task-notification":
+        ew.notification("s1")
+    else:
+        ew.prompt("s1", kind=kind)
+    r = ew.stop("s1")
+    assert (r.code == 2) == resets
+    assert ew.entry("a.md").findings[0].delivery == ("issued" if resets else "unresolved")
+    assert ew.session("s1").wakes == (1 if resets else MAX_ROUNDS)
+
+
+def test_unresolved_redelivered_after_reset_without_runner_and_labelled(ew):  # case 11
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.runner.issue("a.md", problem="kept for later")
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    calls = ew.runner.calls
+    ew.prompt("s1")
+    r = ew.stop("s1")
+    assert r.code == 2 and ew.runner.calls == calls
+    assert f"- {EARLIER}{ew.path('a.md')} [overclaim] kept for later" in r.err
+
+
+def test_reset_is_applied_once_by_overlapping_stops(ew):
+    # A and B both read the same prompt. A resets, then takes a wake. B, recording its
+    # position after A, must not reset again (that would hand back A's wake-up).
+    past_start(ew)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    ew.prompt("s1")
+    set_wakes(ew, 3)
+    with Scheduler(0, ew.clock) as sched:
+        b = sched.spawn("B", lambda: ew.stop("s1", rt=sched.runtime("B")))
+        for _ in range(50):
+            if sched.step("B") in ("scanned", None):
+                break
+        assert b.at == "scanned"
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        while a.runnable:
+            sched.step("A")
+        sched.run_all()
+    assert a.result.code == 2 and b.result.code == 0
+    assert ew.session("s1").wakes == 1
+
+
+def test_resolved_index_finding_dropped_before_redelivery(ew):  # case 11
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.write_tool("s1", "zz.md")  # not in MEMORY.md: an index finding, stored at the cap
+    ew.stop("s1")
+    [f] = ew.entry("zz.md").findings
+    assert f.source == "index" and f.delivery == "unresolved"
+    ew.write_tool("s1", "MEMORY.md", "- [zz.md](zz.md) — note\n")  # fixed
+    ew.prompt("s1")
+    r = ew.stop("s1")
+    assert r.code == 0 and ew.entry("zz.md").findings == []
+
+
+# ---- units ----
+
+
+@pytest.mark.parametrize("rec,want", [
+    ({"type": "user", "message": {"content": "hi"}}, True),
+    ({"type": "user", "origin": {"kind": "human"}, "message": {"content": "hi"}}, True),
+    ({"type": "user", "origin": {"kind": "coordinator"}, "message": {"content": "do it"}}, True),
+    ({"type": "user", "origin": {"kind": "peer"}, "message": {"content": [{"type": "text", "text": "x"}]}}, True),
+    ({"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "done"}}, False),
+    ({"type": "user", "origin": {"kind": "coordinator"}, "isMeta": True, "message": {"content": "x"}}, False),
+    ({"type": "user", "origin": {"kind": "peer"}, "message": {"content": [{"type": "tool_result", "content": "x"}]}},
+     False),
+    ({"type": "user", "origin": {"kind": "coordinator"}, "message": {"content": "Stop hook feedback: x"}}, False),
+    ({"type": "assistant", "origin": {"kind": "coordinator"}, "message": {"content": "x"}}, False),
+])
+def test_is_wake_reset(rec, want):
+    assert is_wake_reset(rec) is want
+
+
+def test_decide_offers_unresolved_only_below_the_cap():
+    led = ledger_with("a.md", "judged", "h1", findings=[finding("k1", "h1", delivery="unresolved")])
+    below = decide(dinput(view("touched", [df("a.md", "h1")], led), wakes=MAX_ROUNDS - 1))
+    at_cap = decide(dinput(view("touched", [df("a.md", "h1")], led), wakes=MAX_ROUNDS))
+    assert below.deliverable == [("/m", "a.md", "k1")] and at_cap.deliverable == [] and at_cap.is_noop
+
+
+def test_retest_index(tmp_path):
+    (tmp_path / "MEMORY.md").write_text("- [a.md](a.md)\n")
+    (tmp_path / "a.md").write_text("a")
+    (tmp_path / "b.md").write_text("b")
+    f = StoredFinding(key="k", hash="h", source="index", delivery="pending", owner_session="s1", owner_agent="main",
+                      raised_at=1.0, body={"file": str(tmp_path / "b.md"), "category": "index",
+                                           "problem": "Not listed in MEMORY.md, so future sessions will not load it."})
+    assert retest_index(f, tmp_path / "b.md") and not retest_index(f, tmp_path / "a.md")
+
+
+def _sf(key: str, raised_at: float, problem: str = "p") -> StoredFinding:
+    return StoredFinding(key=key, hash="h", source="haiku", delivery="issued", owner_session="s1", owner_agent="main",
+                         raised_at=raised_at, body={"file": "/m/a.md", "category": "overclaim", "problem": problem})
+
+
+def test_format_wake_labels_only_findings_raised_before_the_check():
+    text = format_wake([_sf("old", 5.0, "old one"), _sf("new", 20.0, "new one")], 2, False, "Robert", 0, 10.0)
+    lines = text.splitlines()
+    assert lines[2] == f"- {EARLIER}/m/a.md [overclaim] old one" and lines[3] == "- /m/a.md [overclaim] new one"
+    assert LAST.replace("the user", "Robert") not in text
+
+
+def test_format_wake_last_round_line_before_the_closing_line():
+    text = format_wake([_sf("k", 20.0)], MAX_ROUNDS, False, "the user", 3, 10.0)
+    lines = text.splitlines()
+    assert lines[-3] == "3 more not shown. The next check will raise any that still apply."
+    assert lines[-2] == LAST and lines[-1].startswith("Explain each finding to the user")
