@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-import re
 
 import pytest
 
@@ -20,9 +19,7 @@ from memory_check import (
     save_state,
 )
 
-OUTCOMES = ("clean", "stored:", "no time", "error:", "killed:", "session corrupt")
-# The ``owed:<n>`` outcome, told from the per-version ``owed:<hash8>`` lines by length.
-OWED_OUTCOME = re.compile(r"owed:\d{1,7}")
+OUTCOMES = ("clean", "left:", "stored:", "no time", "error:", "killed:", "session corrupt")
 
 
 def sha(p) -> str:
@@ -365,7 +362,7 @@ def test_one_batch_per_excerpt_group_rest_owed(ew):
     ew.stop("s1")
     assert ew.runner.calls == 2 and ew.entry("a.md").judged and ew.entry("b.md").judged is None
     assert f"owed:{hash8(sha(ew.path('b.md')))}" in ew.log() and ew.entry("b.md").claim is None
-    assert ew.log()[-1] == "owed:1"  # the outcome says work is left (review N2)
+    assert ew.log()[-1] == "left:1"  # the outcome says work is left (review N2)
     ew.stop("s1")
     assert ew.entry("b.md").judged and ew.entry("b.md").judged.no_excerpt
 
@@ -451,7 +448,7 @@ def test_every_started_check_logs_one_outcome(ew):  # G10
                 if cur is not None:
                     runs.append(cur)
                 cur = []
-            elif cur is not None and (line.startswith(OUTCOMES) or OWED_OUTCOME.fullmatch(line)):
+            elif cur is not None and line.startswith(OUTCOMES):
                 cur.append(line)
         runs.append(cur)
         assert runs and all(r is not None and len(r) == 1 for r in runs), (session, lines)

@@ -13,6 +13,7 @@ from ledger_helpers import assistant_tool, df, dinput, ev, tf, view
 from memory_check import (
     DEFER_LIVE_SECONDS,
     EPSILON,
+    WRITE_LAG,
     FileEntry,
     Ledger,
     MemoryFolders,
@@ -105,19 +106,24 @@ def test_other_transcript_older_than_ten_minutes_does_not_defer(proj):
     assert proj.defers()
 
 
-def test_evidence_older_than_mtime_minus_epsilon_ignored(proj):
-    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - EPSILON - 1)])
+def test_evidence_older_than_mtime_minus_write_lag_ignored(proj):
+    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - WRITE_LAG - 1)])
     assert not proj.defers()
-    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - EPSILON + 0.01)])  # ISO keeps microseconds only
+    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - WRITE_LAG + 0.01)])  # ISO keeps microseconds only
     assert proj.defers()
 
 
-def test_walk_stops_at_first_record_older_than_mtime(proj):
-    # The writing record is older than the file, behind a newer unrelated record: the walk
-    # backwards stops at the old one, so an even older hit beyond it is never reached.
+def test_record_more_than_epsilon_before_the_write_still_defers(proj):  # review of PR 3, cycle 2
+    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - EPSILON - 58)])
+    assert proj.defers()
+
+
+def test_walk_stops_at_first_record_older_than_mtime_minus_write_lag(proj):
+    # A hit out of time order, behind a record older than mtime − WRITE_LAG: the walk
+    # backwards stops at the old record, so the hit beyond it is never reached.
     newer = assistant_tool("Bash", {"command": "git status"}, ts=iso(proj.now - 5))
-    older = assistant_tool("Bash", {"command": "git log"}, ts=iso(proj.mtime - 100))
-    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - 200), older, newer])
+    older = assistant_tool("Bash", {"command": "git log"}, ts=iso(proj.mtime - WRITE_LAG - 10))
+    proj.transcript("s2.jsonl", [proj.write_rec(proj.mtime - 5), older, newer])
     assert not proj.defers()
 
 

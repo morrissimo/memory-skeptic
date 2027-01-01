@@ -1567,7 +1567,8 @@ def record_binds(
 
     A ``baseline``, an ``exempt``, or a no-excerpt ``judged`` record does not bind a
     session that may have written the version: (a) it has file-level evidence at or
-    after ``rec.mtime − ε``; or (b), for ``baseline``/``exempt`` only, it has
+    after ``rec.mtime − WRITE_LAG`` (a write lands up to that long after its record);
+    or (b), for ``baseline``/``exempt`` only, it has
     folder-level evidence at or before ``rec.mtime + ε`` and its first record is at or
     before ``rec.mtime``. A ``judged`` record made with an excerpt always binds.
     Callers pass ``TouchedFolder.folder_level()`` as ``folder_ev``, so a file-level hit
@@ -1575,7 +1576,7 @@ def record_binds(
     """
     if kind == "judged" and not no_excerpt:
         return True
-    if any(e.ts >= rec.mtime - EPSILON for e in file_ev):
+    if any(e.ts >= rec.mtime - WRITE_LAG for e in file_ev):
         return False
     if kind != "judged" and first_ts is not None and first_ts <= rec.mtime:
         if any(e.ts <= rec.mtime + EPSILON for e in folder_ev):
@@ -1882,6 +1883,13 @@ def update_session[T](
 
 # ε: tolerance when comparing wall-clock times (claim expiry, record timestamps vs mtimes).
 EPSILON = 2.0
+# The longest plausible delay, in seconds, between a ``tool_use`` record's timestamp and
+# the write it makes landing on disk: roughly one long tool call. Used only where the
+# question is "may this record have written this version?": deferral to a live writer
+# (F, ``writer_elsewhere``) and rule (a) of "When a record does not bind"
+# (``record_binds``, which F8 relies on). Everywhere else ε applies. A write landing later
+# than this is audited without its conversation (accepted: it costs excerpt quality only).
+WRITE_LAG = 120.0
 
 
 @dataclass(frozen=True)
@@ -2575,7 +2583,8 @@ def writer_elsewhere(
     Spec §3 "Deferral (F)". The folder named by ``CC_MEMORY_CHECK_MEMORY_DIR`` has no
     project folder, so nothing there is deferred. Otherwise each candidate transcript
     (``_deferral_candidates``) modified within ``DEFER_LIVE_SECONDS`` is read backwards,
-    stopping at the first record older than ``mtime − ε``. A transcript that can't be
+    stopping at the first record older than ``mtime − WRITE_LAG``: a write can land up to
+    ``WRITE_LAG`` after its record (review of PR 3, cycle 2). A transcript that can't be
     read is skipped.
     """
     if mf.extra is not None and folder == mf.extra:
@@ -2588,7 +2597,7 @@ def writer_elsewhere(
         except OSError:
             continue
         for rec in iter_records_reversed(cand):
-            if record_ts(rec, now) < mtime - EPSILON:
+            if record_ts(rec, now) < mtime - WRITE_LAG:
                 break
             if want in record_hits(rec, mf, env):
                 return True
@@ -3068,7 +3077,7 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     if stored:
         _log(ctx, f"stored:{stored}")
     else:
-        _log(ctx, f"owed:{st.owed_left}" if st.owed_left else "clean")
+        _log(ctx, f"left:{st.owed_left}" if st.owed_left else "clean")
     return 0
 
 

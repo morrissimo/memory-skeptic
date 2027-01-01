@@ -187,7 +187,7 @@ def test_unreadable_file_in_untouched_folder_is_skipped(role):  # review nit N11
 from pathlib import Path  # noqa: E402
 
 from ledger_helpers import ev, tf  # noqa: E402
-from memory_check import EPSILON, Ev, choose_excerpt, folder_roles, record_binds  # noqa: E402
+from memory_check import EPSILON, WRITE_LAG, Ev, choose_excerpt, folder_roles, record_binds  # noqa: E402
 
 
 def test_first_sight_owes_files_this_session_may_have_written():
@@ -242,7 +242,7 @@ def test_file_evidence_long_before_the_write_still_unbinds_a_baseline(gap):  # r
 def test_old_file_evidence_does_not_unbind_a_baseline_older_than_the_session():
     led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
     d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
-                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - EPSILON - 0.5)]})}, first_ts=150.0))
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - WRITE_LAG - 0.5)]})}, first_ts=150.0))
     assert d.owed == []
 
 
@@ -281,8 +281,8 @@ def test_binding_only_applies_in_touched_folders():
 def test_record_binds_rules(kind):
     rec = VersionRec("h1", 100.0, 1)
     assert record_binds(kind, rec, False, [], [], None)
-    assert not record_binds(kind, rec, False, [ev(100.0 - EPSILON)], [], None)  # (a), at the edge
-    assert record_binds(kind, rec, False, [ev(100.0 - EPSILON - 0.01)], [], None)
+    assert not record_binds(kind, rec, False, [ev(100.0 - WRITE_LAG)], [], None)  # (a), at the edge
+    assert record_binds(kind, rec, False, [ev(100.0 - WRITE_LAG - 0.01)], [], None)
     assert not record_binds(kind, rec, False, [], [ev(100.0 + EPSILON)], 100.0)  # (b), at the edges
     assert record_binds(kind, rec, False, [], [ev(100.0 + EPSILON + 0.01)], 100.0)
     assert record_binds(kind, rec, False, [], [ev(100.0)], 100.01)

@@ -83,6 +83,49 @@ def test_late_landing_write_audited_after_ledger_loss(ew, via, gap):
     assert ew.entry("a.md").judged and ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
 
 
+# ---- review cycle 2: WRITE_LAG for deferral (F) and F8 ----
+
+
+def test_sixty_second_gap_still_defers_to_the_live_writer(ew):
+    ew.write_tool("A", "c.md")
+    ew.stop("A")
+    ew.write_tool("B", "a.md", gap=60.0)
+    h = sha(ew.path("a.md"))
+    ew.stop("A")
+    assert f"deferred:{hash8(h)}" in ew.log_by("A") and ew.runner.prompts_by_file("a.md") == []
+    ew.stop("B")
+    e = ew.entry("a.md")
+    assert e.judged and e.judged.hash == h and not e.judged.no_excerpt
+    assert len(ew.runner.prompts_by_file("a.md")) == 1
+
+
+def test_sixty_second_gap_no_excerpt_verdict_does_not_bind_the_writer(ew):  # F8
+    ew.write_tool("A", "c.md")
+    ew.stop("A")
+    ew.write_tool("B", "a.md", gap=60.0)
+    ew.tick(700)  # B goes quiet: A does not defer
+    ew.stop("A")
+    assert ew.entry("a.md").judged.no_excerpt
+    ew.stop("B")  # B re-audits once, with its own conversation
+    assert not ew.entry("a.md").judged.no_excerpt and len(ew.runner.prompts_by_file("a.md")) == 2
+    ew.stop("B")
+    ew.stop("A")
+    assert len(ew.runner.prompts_by_file("a.md")) == 2
+
+
+def test_gap_beyond_write_lag_neither_defers_nor_unbinds(ew):
+    # Accepted: a write landing more than WRITE_LAG after its record is audited once,
+    # without its conversation. Nothing is skipped; only the excerpt is lost.
+    ew.write_tool("A", "c.md")
+    ew.stop("A")
+    ew.write_tool("B", "a.md", gap=130.0)
+    ew.stop("A")  # B's transcript is still live, but its record is older than mtime − WRITE_LAG
+    assert not any(line.startswith("deferred:") for line in ew.log_by("A"))
+    assert ew.entry("a.md").judged.no_excerpt
+    ew.stop("B")
+    assert ew.entry("a.md").judged.no_excerpt and len(ew.runner.prompts_by_file("a.md")) == 1
+
+
 # ---- S1: a file-level hit whose name is not the file's ----
 
 
@@ -220,7 +263,7 @@ def test_write_into_a_memory_folder_created_after_the_stop_is_audited(ew, form):
 def test_outcome_counts_versions_left_owed(ew):
     ew.write_tool_many("s1", 4, size=9_000)
     ew.stop("s1")
-    assert ew.log()[-2:] == [f"owed:{hash8(sha(ew.path('f3.md')))}", "owed:1"]
+    assert ew.log()[-2:] == [f"owed:{hash8(sha(ew.path('f3.md')))}", "left:1"]
 
 
 def test_ledger_corrupted_between_steps_is_moved_aside_not_an_error(ew, monkeypatch):
