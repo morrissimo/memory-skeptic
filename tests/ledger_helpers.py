@@ -492,9 +492,21 @@ class EngineWorld:
         self.tool(session, "Bash", {"command": f"ls {self.mem}"})
 
     def prompt(self, session: str, kind: str = "human", text: str = "next please") -> None:
-        """A new user prompt of origin ``kind`` (``human``, ``coordinator``, ``peer``)."""
+        """A new user record of origin ``kind``, shaped as Claude Code writes it.
+
+        ``human``: a typed prompt. ``coordinator`` and ``peer``: ``isMeta: true``, as in
+        real transcripts; a ``peer`` message carries ``origin.msg_id``. ``handback``: a
+        subagent's report coming back, a ``peer`` record with ``origin.handback``.
+        """
         self.tick()
-        self.append(session, {"type": "user", "message": {"content": text}, "origin": {"kind": kind}})
+        rec: dict[str, Any] = {"type": "user", "message": {"content": text}, "origin": {"kind": kind}}
+        if kind == "peer":
+            rec["origin"]["msg_id"] = f"m{self.counter}"
+        elif kind == "handback":
+            rec["origin"] = {"kind": "peer", "handback": {"agent_id": f"a{self.counter}"}}
+        if kind != "human":
+            rec["isMeta"] = True
+        self.append(session, rec)
 
     def notification(self, session: str) -> None:
         """A task-notification user record (how the hook's own wake-up arrives)."""

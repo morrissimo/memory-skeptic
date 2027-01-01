@@ -237,7 +237,7 @@ def test_cap_keeps_auditing_and_stores_unresolved(ew):  # case 11
 
 
 @pytest.mark.parametrize("kind,resets", [("human", True), ("coordinator", True), ("peer", True),
-                                         ("task-notification", False)])
+                                         ("handback", False), ("task-notification", False)])
 def test_wake_resets(ew, kind, resets):  # decision C
     past_start(ew)
     set_wakes(ew, MAX_ROUNDS)
@@ -332,7 +332,16 @@ def test_resolved_index_finding_dropped_before_redelivery(ew):  # case 11
     ({"type": "user", "origin": {"kind": "coordinator"}, "message": {"content": "do it"}}, True),
     ({"type": "user", "origin": {"kind": "peer"}, "message": {"content": [{"type": "text", "text": "x"}]}}, True),
     ({"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "done"}}, False),
-    ({"type": "user", "origin": {"kind": "coordinator"}, "isMeta": True, "message": {"content": "x"}}, False),
+    # Decision C as narrowed 2027-01-01: real coordinator and peer records carry isMeta.
+    ({"type": "user", "origin": {"kind": "coordinator"}, "isMeta": True, "message": {"content": "x"}}, True),
+    ({"type": "user", "origin": {"kind": "peer", "msg_id": "m1"}, "isMeta": True, "message": {"content": "x"}}, True),
+    # A subagent's hand-back is an automatic return: never a reset.
+    ({"type": "user", "origin": {"kind": "peer", "handback": {"agent_id": "a1"}}, "isMeta": True,
+      "message": {"content": "report"}}, False),
+    ({"type": "user", "origin": {"kind": "peer", "handback": None}, "message": {"content": "report"}}, False),
+    ({"type": "user", "origin": {"kind": "task-notification"}, "isMeta": True, "message": {"content": "done"}}, False),
+    ({"type": "user", "origin": {"kind": "coordinator"}, "isCompactSummary": True, "message": {"content": "x"}},
+     False),
     ({"type": "user", "origin": {"kind": "peer"}, "message": {"content": [{"type": "tool_result", "content": "x"}]}},
      False),
     ({"type": "user", "origin": {"kind": "coordinator"}, "message": {"content": "Stop hook feedback: x"}}, False),

@@ -163,15 +163,41 @@ def is_genuine_prompt(record: dict) -> bool:
 WAKE_RESET_KINDS = ("coordinator", "peer")
 
 
+def _agent_prompt_shaped(record: dict) -> bool:
+    """True if a ``user`` record's content reads as a message: not a tool result, not a
+    compaction summary, not hook feedback. ``isMeta`` is not looked at: Claude Code marks
+    every coordinator and peer record with it."""
+    if record.get("type") != "user" or record.get("isCompactSummary") is True:
+        return False
+    content = _content(record)
+    if isinstance(content, str):
+        return not content.startswith(HOOK_FEEDBACK_PREFIXES)
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return False
+        first_text = next(
+            (b.get("text") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)), ""
+        )
+        return not first_text.startswith(HOOK_FEEDBACK_PREFIXES)
+    return False
+
+
 def is_wake_reset(record: dict) -> bool:
-    """True if the record starts a new round of wake-ups: a prompt the person typed
-    (``is_genuine_prompt``), or the same shape of prompt from a coordinator or a peer agent."""
+    """True if the record starts a new round of wake-ups (decision C, narrowed 2027-01-01).
+
+    A prompt the person typed (``is_genuine_prompt``) resets; so does a message from a
+    coordinator or a peer agent, even with ``isMeta: true``. A subagent's hand-back (a
+    ``peer`` record with ``origin.handback``) does not: it is an automatic return, like a
+    ``task-notification``, which never resets either.
+    """
     if is_genuine_prompt(record):
         return True
     origin = record.get("origin")
     if not isinstance(origin, dict) or origin.get("kind") not in WAKE_RESET_KINDS:
         return False
-    return is_genuine_prompt({**record, "origin": {"kind": "human"}})
+    if origin.get("kind") == "peer" and "handback" in origin:
+        return False
+    return _agent_prompt_shaped(record)
 
 
 def current_turn(records: list[dict]) -> tuple[str | None, list[dict]]:
