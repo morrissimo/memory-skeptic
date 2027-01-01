@@ -88,6 +88,28 @@ def test_unparseable_reply_not_judged(ew):  # case 8
     assert f"unparseable:{hash8(sha(ew.path('a.md')))}" in ew.log()
 
 
+def test_reply_of_only_junk_issues_is_unparseable_not_clean(ew):  # review N7
+    ew.runner.raw = '{"issues": [1, null, {"file": 3}, {"problem": "no file"}]}'
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    e = ew.entry("a.md")
+    assert e.judged is None and e.fails == 1
+    assert f"unparseable:{hash8(sha(ew.path('a.md')))}" in ew.log()
+
+
+def test_reply_with_one_usable_issue_among_junk_is_judged(ew):  # review N7: only all-junk is unusable
+    ew.runner.raw = '{"issues": [1, {"file": "a.md", "category": "overclaim", "problem": "p"}]}'
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 2 and ew.entry("a.md").judged
+
+
+def test_reply_with_no_issues_is_clean(ew):
+    ew.runner.raw = '{"issues": []}'
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    assert ew.entry("a.md").judged and ew.entry("a.md").findings == []
+
+
 def test_one_bad_file_in_batch_singles_retried_good_files_judged(ew):  # case 7
     ew.runner.unusable_for("b.md")
     for name in ("a.md", "b.md", "c.md"):

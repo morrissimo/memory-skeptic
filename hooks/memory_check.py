@@ -3400,6 +3400,21 @@ def _match_findings(findings: list[dict], paths: list[Path]) -> dict[Path, list[
 # ---- audit ----
 
 
+def parse_audit_reply(text: str) -> list[dict] | None:
+    """``parse_findings`` for the engine, stricter: a reply that lists issues of which none
+    is usable (``[1, null, {"file": 3}]``) is unusable too, not a clean verdict (review N7).
+
+    ``parse_findings`` itself is shared with the v0.3.0 path and stays as it is.
+    """
+    found = parse_findings(text)
+    if found:
+        return found
+    data = _reply_object(text)
+    if found is None or data is None or data["issues"]:
+        return None
+    return found
+
+
 def make_batches(
     items: list[OwedItem], per_file: int = WRITTEN_FILE_BUDGET, total: int = WRITTEN_BUDGET
 ) -> list[list[OwedItem]]:
@@ -3703,7 +3718,7 @@ def _audit_batch(
     except Exception as exc:
         reply, failure = "", type(exc).__name__
     _checkpoint("after_runner")
-    haiku = parse_findings(reply) if failure is None else None
+    haiku = parse_audit_reply(reply) if failure is None else None
     if haiku is None:
         # Step 4a: never judged on a failed call or an unusable reply.
         out.failed_calls += 1
