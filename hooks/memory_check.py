@@ -1581,7 +1581,9 @@ class Decision:
     """What one check must do, computed by ``decide`` without side effects.
 
     The caller applies it under the ledger lock. Contract for ``stale_findings``: each
-    one is a finding whose version is no longer on disk, and the caller drops it. If the
+    one is a finding whose version is no longer on disk (a shown finding on the judged
+    version is not listed: it is kept as PREVIOUS FINDINGS until a new verdict replaces
+    it, review S2 of PR 4), and the caller drops it. If the
     dropped finding was undelivered (``pending`` or ``unresolved``) and the entry's
     ``judged`` records that finding's hash, the caller also clears ``judged``. Otherwise
     a revert to that hash would be settled with its finding gone, never shown (I2). The
@@ -1799,9 +1801,18 @@ def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEnt
     4.2) has no judged record, so the test is the finding's own hash against the disk.
     ``unresolved`` findings (stored at the wake cap) are deliverable again once the
     effective wake count is below the cap, that is after a reset (§3 step 7).
+
+    A shown (``issued``) finding on the judged version is not stale: it is the next
+    audit's PREVIOUS FINDINGS, kept until a new ``judged`` replaces it
+    (``record_judged``), so a failed or interrupted audit of the next version does not
+    lose it (review S2). Only undelivered findings, and shown ones on any other
+    version, drop as stale.
     """
+    judged_hash = entry.judged.hash if entry.judged is not None else None
     for f in entry.findings:
         if f.hash != disk_hash:
+            if f.delivery == "issued" and f.hash == judged_hash:
+                continue
             d.stale_findings.append((folder, name, f.key))
         elif (f.owner_session, f.owner_agent) != (inp.session, inp.agent):
             continue
@@ -3443,14 +3454,21 @@ def _floor_holds(ctx: CheckContext) -> bool:
 
 
 def _prior_findings(e: FileEntry) -> list[dict]:
-    """The PREVIOUS FINDINGS for an audit of ``e``'s file: findings on its judged version
-    that were shown to Claude (``issued``). Findings never shown are left out: the
-    assistant cannot have answered them, and the prompt says it has."""
+    """The PREVIOUS FINDINGS for an audit of ``e``'s file: Haiku's findings on its judged
+    version that were shown to Claude (``issued``).
+
+    Findings never shown are left out: the assistant cannot have answered them, and the
+    prompt says it has. The hook's own findings (``index``, ``too-large``,
+    ``not-audited``) are left out too (review N6): the prompt calls these "findings you
+    raised", which they are not, and none is Haiku's to repeat or withdraw (the index
+    check reruns at every audit; the other two are about the audit, not the memory).
+    Labelling them instead would change the text sent to Haiku, which needs approval.
+    """
     if e.judged is None:
         return []
     out = []
     for f in e.findings:
-        if f.hash == e.judged.hash and f.delivery == "issued":
+        if f.hash == e.judged.hash and f.delivery == "issued" and f.source == "haiku":
             body = _clean_stored(f)
             if body is not None:
                 out.append(body)

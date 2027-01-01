@@ -795,7 +795,9 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
     Independent of ``decide``: a finding is deliverable iff it is ``pending`` (or
     ``unresolved`` while ``wakes`` is below ``MAX_ROUNDS``, Task 4.3), owned by this
     (session, agent), and about the version now on disk; stale iff it is about a
-    version no longer on disk while the file still exists.
+    version no longer on disk while the file still exists, except a shown (``issued``)
+    finding on the judged version, kept as PREVIOUS FINDINGS until a new verdict
+    replaces it (PR 4 review S2).
     """
     want_deliver, want_stale = set(), set()
     for v in views:
@@ -805,7 +807,8 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
                 continue
             for f in e.findings:
                 if f.hash != cur:
-                    want_stale.add((v.folder, name, f.key))
+                    if not (f.delivery == "issued" and e.judged is not None and f.hash == e.judged.hash):
+                        want_stale.add((v.folder, name, f.key))
                 elif (f.owner_session, f.owner_agent) != (session, agent):
                     continue
                 elif f.delivery == "pending" or (f.delivery == "unresolved" and wakes < memory_check.MAX_ROUNDS):

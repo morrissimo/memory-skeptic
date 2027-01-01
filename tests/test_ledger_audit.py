@@ -286,6 +286,90 @@ def test_findings_never_shown_are_not_sent_as_previous(ew):
     assert "=== PREVIOUS FINDINGS ===" not in ew.runner.prompts_by_file("a.md")[1]
 
 
+def previous_section(prompt: str) -> str:
+    """The PREVIOUS FINDINGS section of a prompt, or "" if it has none."""
+    if "=== PREVIOUS FINDINGS ===" not in prompt:
+        return ""
+    return prompt.split("=== PREVIOUS FINDINGS ===", 1)[1].split("===", 1)[0]
+
+
+def shown_then_edited(ew: EngineWorld) -> None:
+    """a.md V1 is judged with one finding, delivered (``issued``); then a.md becomes V2."""
+    ew.runner.issue("a.md", problem="said once, stated as always")
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 2
+    ew.runner.issues.clear()
+    ew.write_tool("s1", "a.md")
+
+
+def test_previous_findings_survive_a_failed_call(ew):  # review S2
+    shown_then_edited(ew)
+    ew.runner.fail_always()
+    ew.stop("s1")
+    # V1's shown finding stays until a new verdict replaces it.
+    assert [f.delivery for f in ew.entry("a.md").findings] == ["issued"]
+    ew.runner.exc = None
+    ew.stop("s1")
+    assert "said once, stated as always" in previous_section(ew.runner.prompts_by_file("a.md")[-1])
+    e = ew.entry("a.md")
+    assert e.judged.hash == sha(ew.path("a.md")) and e.findings == []
+
+
+def test_previous_findings_survive_a_kill_before_commit(ew, monkeypatch):  # review S2
+    shown_then_edited(ew)
+    real = memory_check._checkpoint
+
+    def killed(name):
+        real(name)
+        if name == "after_runner":
+            raise memory_check.Terminated(15)
+
+    monkeypatch.setattr(memory_check, "_checkpoint", killed)
+    ew.stop("s1")
+    monkeypatch.undo()
+    ew.stop("s1")
+    assert "said once, stated as always" in previous_section(ew.runner.prompts_by_file("a.md")[-1])
+
+
+def test_previous_findings_survive_polling_another_claim(ew):  # review S2
+    # Step 2 runs while another process holds V2; this check polls, then claims V2.
+    shown_then_edited(ew)
+    foreign_claim(ew, "a.md", expires_in=10.0)
+    ew.stop("s1")
+    assert ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
+    assert "said once, stated as always" in previous_section(ew.runner.prompts_by_file("a.md")[-1])
+
+
+def test_hook_findings_are_not_sent_as_previous(ew):  # review N6
+    # zz.md is not in MEMORY.md (index) and over the per-file budget (too-large).
+    ew.runner.issue("zz.md", problem="said once, stated as always")
+    ew.write_tool("s1", "zz.md", "y" * (WRITTEN_FILE_BUDGET + 10))
+    assert ew.stop("s1").code == 2
+    assert sorted(f.source for f in ew.entry("zz.md").findings) == ["haiku", "hook", "index"]
+    ew.runner.issues.clear()
+    ew.write_tool("s1", "zz.md", "short now")
+    ew.stop("s1")
+    prev = previous_section(ew.runner.prompts_by_file("zz.md")[-1])
+    assert "said once, stated as always" in prev
+    assert '"index"' not in prev and "MEMORY.md" not in prev and '"too-large"' not in prev
+
+
+def test_undelivered_findings_of_the_old_version_still_drop_as_stale(ew):  # review S2
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    ew.runner.issues.clear()
+
+    def never_shown(led):
+        led.files["a.md"].findings[0].delivery = "unresolved"
+
+    memory_check.update_ledger(ew.state, ew.mem, never_shown, ew.rt)
+    ew.write_tool("s1", "a.md")
+    ew.runner.fail_always()
+    ew.stop("s1")
+    assert ew.entry("a.md").findings == []
+
+
 def test_no_excerpt_batch_carries_notice_and_excerpt_batch_does_not(ew):  # decision G
     past_first_sight(ew)
     ew.unseen_write("s1", "a.md")
