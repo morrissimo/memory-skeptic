@@ -152,7 +152,8 @@ class World:
     events: list[str] = field(default_factory=list)
 
     @classmethod
-    def create(cls, root: Path, driver: Driver, first_sight: bool = False) -> World:
+    def create(cls, root: Path, driver: Driver, first_sight: bool = False,
+               home_touched: frozenset[str] = HOME_TOUCHED) -> World:
         """Lay out the projects and the sessions.
 
         Sessions in ``HOME_TOUCHED`` touch their home folder at the start (folder-level
@@ -180,7 +181,7 @@ class World:
         for s in w.session_ids:
             w.append_record(s, {"type": "user", "message": {"content": "hello"}, "origin": {"kind": "human"}})
             w.first_ts[s] = w.now
-            if s in HOME_TOUCHED:
+            if s in home_touched:
                 w.touch_folder(s, w.home(s))
         return w
 
@@ -290,14 +291,42 @@ class World:
 # ---- events ----
 
 
+def record_gap(rng: random.Random) -> float:
+    """Seconds from a tool call's transcript record to the write it makes (review S5).
+
+    The record is timestamped when the assistant message is written; the file changes
+    when the tool runs, usually within ε but sometimes a minute later (a slow Bash
+    command). A small negative gap (the file's mtime up to 1 s before the record's
+    timestamp) stands for clock granularity; a large one is not plausible.
+    """
+    r = rng.random()
+    if r < 0.15:
+        return -rng.uniform(0.0, 1.0)
+    if r < 0.55:
+        return rng.uniform(0.0, EPSILON)
+    return rng.uniform(EPSILON, 60.0)
+
+
+def with_gap(world: World, gap: float, record: Callable[[], None], write: Callable[[], None]) -> None:
+    """Run ``record`` and ``write`` ``|gap|`` seconds apart: the record first when ``gap ≥ 0``.
+
+    The world clock moves across the gap, so nothing else happens in between.
+    """
+    first, second = (record, write) if gap >= 0 else (write, record)
+    first()
+    world.now += abs(gap)
+    second()
+
+
 def ev_write_tool(world: World, rng: random.Random) -> None:
     """A session writes a memory file with the Write tool, usually in its home folder."""
     session = rng.choice(world.session_ids)
     folder = world.home(session) if rng.random() < 0.8 else rng.choice(world.folders())
     name = rng.choice(FILE_NAMES)
-    world.write(folder, name, session, "main", "tool")
-    world.tool_write_record(session, Path(folder) / name)
-    world.events.append(f"write_tool {session} {world.short(folder)}/{name} v{world.counter}")
+    gap = record_gap(rng)
+    with_gap(world, gap, lambda: world.tool_write_record(session, Path(folder) / name),
+             lambda: world.write(folder, name, session, "main", "tool"))
+    world.events.append(f"write_tool {session} {world.short(folder)}/{name} v{world.counter} gap={gap:+.1f}")
 
 
 def ev_write_unseen(world: World, rng: random.Random) -> None:
@@ -330,9 +359,10 @@ def ev_revert(world: World, rng: random.Random) -> None:
     old_v = world.contents[h].decode().split()[-1]
     if rng.random() < 0.5:
         session = rng.choice(world.session_ids)
-        world.write(folder, name, session, "main", "tool", data=world.contents[h])
-        world.tool_write_record(session, Path(folder) / name)
-        world.events.append(f"revert_tool {session} {world.short(folder)}/{name} to v{old_v}")
+        gap = record_gap(rng)
+        with_gap(world, gap, lambda: world.tool_write_record(session, Path(folder) / name),
+                 lambda: world.write(folder, name, session, "main", "tool", data=world.contents[h]))
+        world.events.append(f"revert_tool {session} {world.short(folder)}/{name} to v{old_v} gap={gap:+.1f}")
     else:
         world.write(folder, name, None, None, "unseen", data=world.contents[h])
         world.events.append(f"revert_unseen {world.short(folder)}/{name} to v{old_v}")
@@ -367,20 +397,25 @@ def ev_write_bash(world: World, rng: random.Random) -> None:
     name = rng.choice(FILE_NAMES)
     path = Path(folder) / name
     form = rng.choice(["abs", "cd", "python"])
-    world.write(folder, name, session, "main", "bash")
-    if form == "abs":
-        cmd = f"echo x >> {path}"
-        world.note_file_evidence(session, folder, name)
-    elif form == "cd":
-        cmd = f"cd {folder} && echo x >> {name}"
-        world.touch_folder(session, folder, record=False)
-        if folder == world.home(session):
+
+    def record() -> None:
+        """Append the command's record and note the evidence it gives."""
+        if form == "abs":
+            cmd = f"echo x >> {path}"
             world.note_file_evidence(session, folder, name)
-    else:
-        cmd = f"python3 -c \"open('{path}','a').write('x')\""
-        world.touch_folder(session, folder, record=False)
-    world.bash_record(session, cmd)
-    world.events.append(f"write_bash/{form} {session} {world.short(folder)}/{name} v{world.counter}")
+        elif form == "cd":
+            cmd = f"cd {folder} && echo x >> {name}"
+            world.touch_folder(session, folder, record=False)
+            if folder == world.home(session):
+                world.note_file_evidence(session, folder, name)
+        else:
+            cmd = f"python3 -c \"open('{path}','a').write('x')\""
+            world.touch_folder(session, folder, record=False)
+        world.bash_record(session, cmd)
+
+    gap = record_gap(rng)
+    with_gap(world, gap, record, lambda: world.write(folder, name, session, "main", "bash"))
+    world.events.append(f"write_bash/{form} {session} {world.short(folder)}/{name} v{world.counter} gap={gap:+.1f}")
 
 
 def ev_rename(world: World, rng: random.Random) -> None:
@@ -788,7 +823,8 @@ def check_invariants(world: World, state_dir: Path, log_lines: list[str], delive
     return out
 
 
-def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40, first_sight: bool = False) -> list[str]:
+def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40, first_sight: bool = False,
+             home_touched: frozenset[str] = HOME_TOUCHED) -> list[str]:
     """Run ``steps`` random events from ``kinds`` in a fresh world, then one Stop per
     session, then check; return every violation found during and after the run.
 
@@ -797,7 +833,7 @@ def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40, f
     how to reproduce it.
     """
     rng = random.Random(seed)
-    world = World.create(driver.root / str(seed), driver, first_sight=first_sight)
+    world = World.create(driver.root / str(seed), driver, first_sight=first_sight, home_touched=home_touched)
     begin = getattr(driver, "begin", None)
     if begin is not None:
         begin(world, seed)

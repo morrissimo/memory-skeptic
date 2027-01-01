@@ -42,11 +42,22 @@ def test_decide_driver_keeps_invariants(seed, tmp_path):
 HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete", "rename", "stop", "second_session",
               "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
 HOOK_SEEDS = range(int(os.environ.get("MC_HOOK_PROPERTY_SEEDS", "100")))
+# Writes with record→write gaps racing first sight and ledger loss (review B1/S5).
+HOOK_FIRST_SIGHT_KINDS = ["write_tool", "write_bash", "ledger_loss", "stop", "step", "runner_return"]
 
 
 @pytest.mark.parametrize("seed", HOOK_SEEDS)
 def test_hook_driver_keeps_invariants(seed, tmp_path):  # Task 3.7
     violations = run_seed(seed, HookDriver(tmp_path), kinds=HOOK_KINDS, first_sight=seed % 3 == 0)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_hook_driver_first_sight_with_record_gaps(seed, tmp_path):
+    # No session touches its home folder at the start, so a writer's own records are the
+    # only evidence: nobody else's folder evidence can mask a baseline that binds it.
+    violations = run_seed(seed, HookDriver(tmp_path), kinds=HOOK_FIRST_SIGHT_KINDS, steps=30, first_sight=True,
+                          home_touched=frozenset())
     assert violations == [], f"seed {seed}: {violations}"
 
 
