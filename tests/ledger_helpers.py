@@ -400,31 +400,62 @@ class EngineWorld:
 
     # -- actions --
 
-    def write_tool(self, session: str, name: str, body: str | None = None, folder: Path | None = None) -> Path:
-        """``session`` writes a memory file with the Write tool."""
+    def write_tool(self, session: str, name: str, body: str | None = None, folder: Path | None = None,
+                   gap: float = 0.0, record_name: str | None = None) -> Path:
+        """``session`` writes a memory file with the Write tool.
+
+        ``gap`` > 0: the record is written first and the file lands ``gap`` seconds later
+        (review S5); ``gap`` < 0: the file first. ``record_name`` makes the record name a
+        different file than the one that changes (``memory.md`` for ``MEMORY.md`` on a
+        case-insensitive disk).
+        """
         self.tick()
-        p = self.write_file(name, body, folder)
-        self.tool(session, "Write", {"file_path": str(p), "content": p.read_text(errors="replace")})
+        p = self.path(name, folder)
+        body = body if body is not None else f"# {name}\nversion {self.counter + 1}\n"
+        named = p.with_name(record_name) if record_name else p
+
+        def record() -> None:
+            """Append the Write record."""
+            self.tool(session, "Write", {"file_path": str(named), "content": body})
+
+        self._with_gap(gap, record, lambda: self.write_file(name, body, folder))
         return p
+
+    def _with_gap(self, gap: float, record: Callable[[], None], write: Callable[[], None]) -> None:
+        """Run ``record`` then ``write`` ``gap`` seconds apart (``write`` first if ``gap`` < 0)."""
+        first, second = (record, write) if gap >= 0 else (write, record)
+        first()
+        self.tick(abs(gap))
+        second()
 
     def write_tool_many(self, session: str, n: int, size: int = 100) -> list[Path]:
         """``session`` writes ``f0.md`` … with the Write tool, ``size`` characters each."""
         return [self.write_tool(session, f"f{i}.md", f"# f{i}\n" + "x" * size) for i in range(n)]
 
-    def bash(self, session: str, cmd: str, write: str | None = None) -> None:
+    def bash(self, session: str, cmd: str, write: str | Path | None = None, gap: float = 0.0,
+             also: tuple[str, ...] = ()) -> None:
         """``session`` runs a Bash command; its effect is to append a line to the ``>>`` target
-        in ``cmd`` (or to ``write`` in ``mem``, when given)."""
+        in ``cmd`` (or to ``write``, a name in ``mem`` or a path, when given) and to each name
+        in ``also``. ``gap`` is as for ``write_tool``."""
         self.tick()
-        target = self.path(write) if write else None
+        target = (write if isinstance(write, Path) else self.path(write)) if write else None
         if target is None:
             m = re.search(r">>\s*(\S+\.md)", cmd)
             target = Path(m.group(1)) if m else None
-        if target is not None:
-            self.counter += 1
-            with target.open("a") as f:
-                f.write(f"line {self.counter}\n")
-            os.utime(target, (self.now(), self.now()))
-        self.tool(session, "Bash", {"command": cmd, "description": "edit memory"})
+        targets = ([target] if target is not None else []) + [self.path(n) for n in also]
+
+        def effect() -> None:
+            """Append a line to every target, with an mtime of now."""
+            for t in targets:
+                self.counter += 1
+                t.parent.mkdir(parents=True, exist_ok=True)
+                with t.open("a") as f:
+                    f.write(f"line {self.counter}\n")
+                os.utime(t, (self.now(), self.now()))
+
+        # (The description must not name a memory folder: "memory" alone, relative to the
+        # cwd, is a folder-level hit that would mask what ``cmd`` gives.)
+        self._with_gap(gap, lambda: self.tool(session, "Bash", {"command": cmd, "description": "run it"}), effect)
 
     def mcp(self, session: str, name: str, folder: Path | None = None) -> Path:
         """``session`` writes a memory file through an MCP file tool."""

@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 
 import pytest
 
@@ -19,7 +20,9 @@ from memory_check import (
     save_state,
 )
 
-OUTCOMES = ("clean", "stored:", "no time", "error:", "killed:", "ledger corrupt:", "session corrupt")
+OUTCOMES = ("clean", "stored:", "no time", "error:", "killed:", "session corrupt")
+# The ``owed:<n>`` outcome, told from the per-version ``owed:<hash8>`` lines by length.
+OWED_OUTCOME = re.compile(r"owed:\d{1,7}")
 
 
 def sha(p) -> str:
@@ -119,10 +122,10 @@ def test_corrupt_ledger_moved_aside_and_logged(ew):
     lp.write_text("{broken")
     ew.write_tool("s1", "b.md")
     r = ew.stop("s1")
-    assert r.code == 0 and ew.log()[-1] == f"ledger corrupt:{ew.mem}"
-    assert not lp.exists() and len(list(ew.state.glob(lp.name + ".corrupt-*"))) == 1
-    ew.stop("s1")  # first sight: the whole transcript is evidence again
-    assert ew.entry("b.md").judged and ew.entry("a.md").judged
+    # Moved aside, logged, and the same Stop goes on at first sight (review N4).
+    assert r.code == 0 and ew.log()[-3:] == [f"ledger corrupt:{ew.mem}", "start", "clean"]
+    assert len(list(ew.state.glob(lp.name + ".corrupt-*"))) == 1
+    assert ew.entry("b.md").judged and ew.entry("a.md").judged  # the session's evidence covers both
 
 
 def test_corrupt_session_record_moved_aside_and_logged(ew):
@@ -362,6 +365,7 @@ def test_one_batch_per_excerpt_group_rest_owed(ew):
     ew.stop("s1")
     assert ew.runner.calls == 2 and ew.entry("a.md").judged and ew.entry("b.md").judged is None
     assert f"owed:{hash8(sha(ew.path('b.md')))}" in ew.log() and ew.entry("b.md").claim is None
+    assert ew.log()[-1] == "owed:1"  # the outcome says work is left (review N2)
     ew.stop("s1")
     assert ew.entry("b.md").judged and ew.entry("b.md").judged.no_excerpt
 
@@ -447,7 +451,7 @@ def test_every_started_check_logs_one_outcome(ew):  # G10
                 if cur is not None:
                     runs.append(cur)
                 cur = []
-            elif cur is not None and line.startswith(OUTCOMES):
+            elif cur is not None and (line.startswith(OUTCOMES) or OWED_OUTCOME.fullmatch(line)):
                 cur.append(line)
         runs.append(cur)
         assert runs and all(r is not None and len(r) == 1 for r in runs), (session, lines)

@@ -230,11 +230,28 @@ def test_baseline_by_other_session_does_not_bind_writer_with_file_evidence():  #
     assert [o.name for o in d.owed] == ["a.md"]
 
 
-def test_old_file_evidence_does_not_unbind():
+@pytest.mark.parametrize("gap", [EPSILON + 0.5, 3.0, 10.0, 60.0])
+def test_file_evidence_long_before_the_write_still_unbinds_a_baseline(gap):  # review B1
+    # The record is written when the tool is called; the file lands when it runs.
     led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
     d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
-                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - EPSILON - 0.5)]})}, first_ts=1.0))
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - gap)]})}, first_ts=1.0))
+    assert [o.name for o in d.owed] == ["a.md"] and d.owed[0].excerpt == ev(100.0 - gap)
+
+
+def test_old_file_evidence_does_not_unbind_a_baseline_older_than_the_session():
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - EPSILON - 0.5)]})}, first_ts=150.0))
     assert d.owed == []
+
+
+def test_file_evidence_for_another_name_unbinds_by_folder():  # review S1: {a,b}.md, case variants
+    led = ledger_with("MEMORY.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("MEMORY.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"memory.md": [ev(99.0)]})}, first_ts=1.0))
+    # Owed, but with no excerpt: a record about memory.md is no conversation about MEMORY.md.
+    assert [o.name for o in d.owed] == ["MEMORY.md"] and d.owed[0].excerpt is None
 
 
 def test_no_excerpt_verdict_rechecked_once_by_writer():  # F8
