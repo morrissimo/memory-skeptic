@@ -3242,6 +3242,8 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     code = deliver(ctx, d.deliverable + st.committed)
     if st.outcome is None:
         st.outcome = "no time" if audit.no_time else (f"left:{st.owed_left}" if st.owed_left else "clean")
+    elif st.owed_left:
+        st.outcome += f" left:{st.owed_left}"  # delivered or stored, with versions still owed (review N4)
     _log(ctx, st.outcome)
     return code
 
@@ -4122,8 +4124,8 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
                         moved.append(key)
             return moved
 
-        _each_folder(ctx, keys, store)
-        st.outcome = f"cap:{len(rows)} stored"
+        # The rows moved now; one already ``unresolved`` (or taken meanwhile) isn't counted (review N4).
+        st.outcome = f"cap:{len(_each_folder(ctx, keys, store))} stored"
         return 0
     st.wake_taken = True
     _checkpoint("wake_counted")

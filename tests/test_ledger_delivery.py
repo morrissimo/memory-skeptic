@@ -255,6 +255,36 @@ def test_cap_keeps_auditing_and_stores_unresolved(ew):  # case 11
     assert len(ew.log()) == n  # nothing to do until a reset
 
 
+def test_outcome_counts_versions_left_owed_beside_the_delivery(ew):  # review N4
+    ew.runner.issue("f0.md")
+    ew.runner.unusable_for("f1.md")
+    ew.write_tool_many("s1", 2)
+    r = ew.stop("s1")
+    assert r.code == 2 and ew.log()[-1] == "issues:1 left:1"
+
+
+def test_cap_outcome_counts_rows_actually_stored(ew, monkeypatch):  # review N4
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    assert ew.log()[-1] == "cap:1 stored"
+    # Below the cap when this check decides, so the unresolved finding is offered; at the
+    # cap again when it delivers (another check took the last wake): nothing moves.
+    set_wakes(ew, MAX_ROUNDS - 1)
+    real = memory_check._checkpoint
+
+    def other_takes_last_wake(name):
+        real(name)
+        if name == "scanned":
+            set_wakes(ew, MAX_ROUNDS)
+
+    monkeypatch.setattr(memory_check, "_checkpoint", other_takes_last_wake)
+    assert ew.stop("s1").code == 0
+    assert ew.log()[-1] == "cap:0 stored" and ew.entry("a.md").findings[0].delivery == "unresolved"
+
+
 @pytest.mark.parametrize("kind,resets", [("human", True), ("coordinator", True), ("peer", True),
                                          ("handback", False), ("task-notification", False)])
 def test_wake_resets(ew, kind, resets):  # decision C
