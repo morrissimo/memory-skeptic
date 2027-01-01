@@ -6,14 +6,17 @@ Seeds are ``range(MC_PROPERTY_SEEDS)`` (default 200); a failure names its seed a
 import hashlib
 import os
 import random
+from pathlib import Path
 
 import pytest
 
 from ledger_sim import (
     EVENT_KINDS,
     DecideDriver,
+    HookDriver,
     KeepJudgedOnStaleDriver,
     NeverJudgeDriver,
+    NoEvidenceDriver,
     World,
     check_decision,
     check_invariants,
@@ -23,16 +26,94 @@ from ledger_sim import (
     killed_before_delivery,
     run_seed,
 )
-from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding
+from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding, ledger_path
 
 SEEDS = range(int(os.environ.get("MC_PROPERTY_SEEDS", "200")))
 PR1_KINDS = ["write_tool", "write_unseen", "revert", "delete", "stop"]
+PR3_DECIDE_KINDS = PR1_KINDS + ["ledger_loss"]
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_decide_driver_keeps_invariants(seed, tmp_path):
     violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR1_KINDS)
     assert violations == [], f"seed {seed}: {violations}"
+
+
+HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete", "rename", "stop", "second_session",
+              "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
+HOOK_SEEDS = range(int(os.environ.get("MC_HOOK_PROPERTY_SEEDS", "100")))
+# Writes with record→write gaps racing first sight and ledger loss (review B1/S5).
+HOOK_FIRST_SIGHT_KINDS = ["write_tool", "write_bash", "ledger_loss", "stop", "step", "runner_return"]
+
+
+@pytest.mark.parametrize("seed", HOOK_SEEDS)
+def test_hook_driver_keeps_invariants(seed, tmp_path):  # Task 3.7
+    violations = run_seed(seed, HookDriver(tmp_path), kinds=HOOK_KINDS, first_sight=seed % 3 == 0)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_hook_driver_first_sight_with_record_gaps(seed, tmp_path):
+    # No session touches its home folder at the start, so a writer's own records are the
+    # only evidence: nobody else's folder evidence can mask a baseline that binds it.
+    violations = run_seed(seed, HookDriver(tmp_path), kinds=HOOK_FIRST_SIGHT_KINDS, steps=30, first_sight=True,
+                          home_touched=frozenset())
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+def test_hook_driver_exercises_overlap_and_judges(tmp_path):
+    # Not vacuous: across a few seeds Stops overlap, runners fail, and versions get judged.
+    calls = overlaps = 0
+    events: list[str] = []
+    log: list[str] = []
+    for s in range(10):
+        d = HookDriver(tmp_path / str(s))
+        assert run_seed(s, d, kinds=HOOK_KINDS, first_sight=s % 3 == 0) == []
+        calls += d.calls
+        events += d.trace
+        log += d.log_seen
+        overlaps += d.max_in_flight > 1
+    assert calls > 20 and overlaps >= 3
+    assert any(e.startswith("runner_fail s") for e in events)
+    for prefix in ("deferred:", "unclaimed:", "owed:", "stored:", "error:ScriptedFailure"):
+        assert any(line.startswith(prefix) for line in log), prefix
+
+
+def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
+    import memory_check
+    monkeypatch.setattr(memory_check, "commit_judged", lambda *a, **k: False)
+    caught = [s for s in range(5) if run_seed(s, HookDriver(tmp_path / str(s)), kinds=HOOK_KINDS)]
+    assert len(caught) == 5
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_decide_driver_first_sight_and_ledger_loss(seed, tmp_path):  # Task 3.3
+    violations = run_seed(seed, DecideDriver(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=seed % 2 == 0)
+    assert violations == [], f"seed {seed}: {violations}"
+
+
+def test_oracle_catches_a_bypassed_binding_rule(tmp_path):
+    # Without the session's evidence, first-sight baselines bind and its writes go unaudited.
+    caught = [s for s in range(20) if run_seed(s, NoEvidenceDriver(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=True)]
+    assert len(caught) >= 10
+
+
+def test_home_role_and_first_sight_occur(tmp_path):
+    roles: set[str] = set()
+    first: list[bool] = []
+    orig = DecideDriver.stop
+
+    class Spy(DecideDriver):
+        def stop(self, world, session):
+            for folder in world.folders():
+                touched = folder in world.touched_at[session]
+                roles.add("touched" if touched else ("home" if folder == world.home(session) else "stat"))
+                first.append(not ledger_path(world.state_dir, Path(folder)).exists())
+            orig(self, world, session)
+
+    for s in range(5):
+        run_seed(s, Spy(tmp_path), kinds=PR3_DECIDE_KINDS, first_sight=True)
+    assert roles == {"touched", "home", "stat"} and any(first)
 
 
 def test_oracle_catches_a_skipped_version(tmp_path):

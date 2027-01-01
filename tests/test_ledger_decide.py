@@ -180,3 +180,149 @@ def test_unreadable_file_in_untouched_folder_is_skipped(role):  # review nit N11
     led = ledger_with("a.md", "judged", "h1", findings=[finding("k1", "h1")])
     d = decide(dinput(view(role, [df("a.md", None)], led)))
     assert d == Decision()
+
+
+# ---- Task 3.3: cover roles, binding rule, excerpt selection, first sight ----
+
+from pathlib import Path  # noqa: E402
+
+from ledger_helpers import ev, tf  # noqa: E402
+from memory_check import EPSILON, WRITE_LAG, Ev, choose_excerpt, folder_roles, record_binds  # noqa: E402
+
+
+def test_first_sight_owes_files_this_session_may_have_written():
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100), df("old.md", "h0", mtime=10)], None),
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.5)]})}, first_ts=50.0))
+    assert [o.name for o in d.owed] == ["a.md"]  # old.md stays baseline (G11)
+    assert {n for _, n, _ in d.baseline_new} == {"a.md", "old.md"} and d.owed[0].excerpt == ev(100.5)
+
+
+def test_first_sight_in_home_folder_owes_nothing():
+    d = decide(dinput(view("home", [df("a.md", "h1", mtime=100)], None),
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.5)]})}, first_ts=50.0))
+    assert d.owed == [] and len(d.baseline_new) == 1 and d.unclaimed == []
+
+
+def test_baseline_by_other_session_does_not_bind_writer_with_folder_evidence():  # F3, Bash
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(folder_ev=[ev(99.0)])}, first_ts=90.0))
+    assert [o.name for o in d.owed] == ["a.md"] and d.owed[0].excerpt == ev(99.0)
+
+
+def test_folder_evidence_does_not_unbind_if_session_started_after_mtime():
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(folder_ev=[ev(99.0)])}, first_ts=150.0))
+    assert d.owed == []
+
+
+def test_folder_evidence_does_not_unbind_without_first_ts():
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led), touched={"/m": tf(folder_ev=[ev(99.0)])}))
+    assert d.owed == []
+
+
+def test_baseline_by_other_session_does_not_bind_writer_with_file_evidence():  # F3, Write
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"a.md": [ev(98.5)]})}, first_ts=150.0))
+    assert [o.name for o in d.owed] == ["a.md"]
+
+
+@pytest.mark.parametrize("gap", [EPSILON + 0.5, 3.0, 10.0, 60.0])
+def test_file_evidence_long_before_the_write_still_unbinds_a_baseline(gap):  # review B1
+    # The record is written when the tool is called; the file lands when it runs.
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - gap)]})}, first_ts=1.0))
+    assert [o.name for o in d.owed] == ["a.md"] and d.owed[0].excerpt == ev(100.0 - gap)
+
+
+def test_old_file_evidence_does_not_unbind_a_baseline_older_than_the_session():
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"a.md": [ev(100.0 - WRITE_LAG - 0.5)]})}, first_ts=150.0))
+    assert d.owed == []
+
+
+def test_file_evidence_for_another_name_unbinds_by_folder():  # review S1: {a,b}.md, case variants
+    led = ledger_with("MEMORY.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("touched", [df("MEMORY.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"memory.md": [ev(99.0)]})}, first_ts=1.0))
+    # Owed, but with no excerpt: a record about memory.md is no conversation about MEMORY.md.
+    assert [o.name for o in d.owed] == ["MEMORY.md"] and d.owed[0].excerpt is None
+
+
+def test_no_excerpt_verdict_rechecked_once_by_writer():  # F8
+    led = ledger_with("a.md", "judged", "h1", mtime=100.0, no_excerpt=True)
+    touched = {"/m": tf(file_ev={"a.md": [ev(101.0)]})}
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led), touched=touched))
+    assert [o.name for o in d.owed] == ["a.md"]
+    led.files["a.md"].judged.no_excerpt = False
+    assert decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led), touched=touched)).owed == []
+
+
+def test_no_excerpt_verdict_not_unbound_by_folder_evidence():
+    led = ledger_with("a.md", "judged", "h1", mtime=100.0, no_excerpt=True)
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(folder_ev=[ev(99.0)])}, first_ts=1.0))
+    assert d.owed == []
+
+
+def test_binding_only_applies_in_touched_folders():
+    led = ledger_with("a.md", "baseline", "h1", mtime=100.0)
+    d = decide(dinput(view("home", [df("a.md", "h1", mtime=100.0)], led),
+                      touched={"/m": tf(file_ev={"a.md": [ev(101.0)]})}, first_ts=1.0))
+    assert d.owed == [] and d.unclaimed == [] and d.is_noop
+
+
+@pytest.mark.parametrize("kind", ["baseline", "exempt"])
+def test_record_binds_rules(kind):
+    rec = VersionRec("h1", 100.0, 1)
+    assert record_binds(kind, rec, False, [], [], None)
+    assert not record_binds(kind, rec, False, [ev(100.0 - WRITE_LAG)], [], None)  # (a), at the edge
+    assert record_binds(kind, rec, False, [ev(100.0 - WRITE_LAG - 0.01)], [], None)
+    assert not record_binds(kind, rec, False, [], [ev(100.0 + EPSILON)], 100.0)  # (b), at the edges
+    assert record_binds(kind, rec, False, [], [ev(100.0 + EPSILON + 0.01)], 100.0)
+    assert record_binds(kind, rec, False, [], [ev(100.0)], 100.01)
+
+
+def test_record_binds_judged():
+    rec = VersionRec("h1", 100.0, 1)
+    assert record_binds("judged", rec, False, [ev(200.0)], [ev(50.0)], 1.0)  # with an excerpt: always binds
+    assert not record_binds("judged", rec, True, [ev(200.0)], [], None)
+    assert record_binds("judged", rec, True, [], [ev(50.0)], 1.0)  # (b) is for baseline/exempt only
+
+
+def test_excerpt_file_level_beats_folder_level():
+    assert choose_excerpt([ev(5.0, "/f")], [ev(9.0, "/g")], mtime=10.0) == ev(5.0, "/f")
+    assert choose_excerpt([ev(5.0, "/f"), ev(7.0, "/h"), ev(6.0, "/i")], [], mtime=10.0) == ev(7.0, "/h")
+
+
+def test_excerpt_latest_folder_evidence_up_to_mtime_plus_epsilon():
+    assert choose_excerpt([], [ev(90.0, "/a"), ev(101.0, "/b"), ev(103.0, "/c")], mtime=100.0) == ev(101.0, "/b")
+
+
+def test_excerpt_ignores_folder_evidence_after_mtime_plus_epsilon():
+    assert choose_excerpt([], [ev(103.0)], mtime=100.0) is None
+
+
+def test_no_evidence_gives_no_excerpt():
+    assert choose_excerpt([], [], 1.0) is None
+
+
+def test_owed_item_gets_excerpt_from_touched_evidence():
+    d = decide(dinput(view("touched", [df("a.md", "h1", mtime=10.0)], Ledger("/m", {})),
+                      touched={"/m": tf(file_ev={"a.md": [ev(10.0, "/x.jsonl")]})}))
+    assert d.owed[0].excerpt == Ev("/x.jsonl", 10.0)
+
+
+def test_roles():
+    assert folder_roles(Path("/h"), None, ["/t"], ["/h", "/t", "/o"]) == {"/t": "touched", "/h": "home", "/o": "stat"}
+
+
+def test_roles_extra_is_home_and_touched_wins():
+    got = folder_roles(Path("/h"), Path("/x"), ["/h"], ["/o"])
+    assert got == {"/h": "touched", "/x": "home", "/o": "stat"}
+    assert folder_roles(None, None, [], []) == {}

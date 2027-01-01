@@ -12,9 +12,11 @@ implement ``Driver``, and new invariants are added to ``INVARIANTS`` (and to the
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import random
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -22,13 +24,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+import memory_check
+from ledger_helpers import FakeClock
+from ledger_sched import Scheduler
 from memory_check import (
+    EPSILON,
     DecideInput,
     Decision,
+    DiskFile,
+    Ev,
     FileEntry,
     FolderView,
     Ledger,
     StoredFinding,
+    TouchedFolder,
     decide,
     hash8,
     ledger_path,
@@ -43,6 +52,10 @@ PROJECTS = ("p0", "p1")
 SESSIONS = {"s0": "p0", "s1": "p0", "s2": "p1"}
 FILE_NAMES = ("MEMORY.md", "a.md", "b.md", "c.md")
 START_WALL = 1_800_000_000.0
+# Sessions that touch their home folder at the start; s1 starts with p0 in the ``home`` role.
+HOME_TOUCHED = frozenset({"s0", "s2"})
+# Files already in every folder in a first-sight world, older than every session.
+BACKLOG = ("MEMORY.md", "a.md")
 
 Via = Literal["tool", "bash", "unseen"]
 
@@ -122,6 +135,13 @@ class World:
     stops: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     # session -> folder -> first time the session wrote to or touched it (ground truth).
     touched_at: dict[str, dict[str, float]] = field(default_factory=lambda: defaultdict(dict))
+    # session -> folder -> the evidence its transcript holds (ground truth for DecideDriver;
+    # the real hook derives the same from the transcript records).
+    evidence: dict[str, dict[str, TouchedFolder]] = field(default_factory=lambda: defaultdict(dict))
+    # session -> time of its first transcript record.
+    first_ts: dict[str, float] = field(default_factory=dict)
+    # folder -> times its ledger was lost (deleted); re-audits across a loss are allowed (I3).
+    ledger_losses: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     judgments: list[Judgment] = field(default_factory=list)
     computed: list[Computed] = field(default_factory=list)
     log_lines: list[str] = field(default_factory=list)
@@ -132,15 +152,17 @@ class World:
     events: list[str] = field(default_factory=list)
 
     @classmethod
-    def create(cls, root: Path, driver: Driver) -> World:
-        """Lay out the projects and an empty ledger per memory folder (PR 1: no first sight).
+    def create(cls, root: Path, driver: Driver, first_sight: bool = False,
+               home_touched: frozenset[str] = HOME_TOUCHED) -> World:
+        """Lay out the projects and the sessions.
 
-        Every session touches its own project's memory folder from the start, so the
-        ``home`` role (home folder not touched) never occurs, and with every ledger
-        present neither does first sight.
+        Sessions in ``HOME_TOUCHED`` touch their home folder at the start (folder-level
+        evidence, like a ``cd`` into it); the others start with it untouched, so their
+        Stops see it in the ``home`` role until they write there.
 
-        TODO(Task 3.3): add sessions that start without touching their home folder, and
-        the ``first_sight`` / ``ledger_loss`` event kinds, so those paths run here too.
+        Without ``first_sight``, every memory folder starts with an empty ledger. With
+        it, there are no ledgers and each folder holds a backlog of files written before
+        any session started (G11: they must stay baseline unless a session writes them).
         """
         root.mkdir(parents=True, exist_ok=True)
         root = root.resolve()
@@ -148,11 +170,37 @@ class World:
         for p in PROJECTS:
             (w.projects_root / p / "memory").mkdir(parents=True)
             folder = w.memory(p)
-            save_state(ledger_path(w.state_dir, Path(folder)), Ledger(folder, {}).to_json())
+            if first_sight:
+                w.now = START_WALL - 100.0
+                for name in BACKLOG:
+                    w.write(folder, name, None, None, "unseen")
+                w.now = START_WALL
+            else:
+                save_state(ledger_path(w.state_dir, Path(folder)), Ledger(folder, {}).to_json())
+        w.last_written = None
         for s in w.session_ids:
-            w.transcript(s).touch()
-            w.touched_at[s][w.home(s)] = w.now
+            w.append_record(s, {"type": "user", "message": {"content": "hello"}, "origin": {"kind": "human"}})
+            w.first_ts[s] = w.now
+            if s in home_touched:
+                w.touch_folder(s, w.home(s))
         return w
+
+    def touch_folder(self, session: str, folder: str, record: bool = True) -> None:
+        """Record folder-level evidence: ``session`` touched ``folder`` now without naming a file.
+
+        With ``record``, also append the ``ls`` that did it to the transcript.
+        """
+        self.touched_at[session].setdefault(folder, self.now)
+        tf = self.evidence[session].setdefault(folder, TouchedFolder())
+        tf.folder_ev.append(Ev(str(self.transcript(session)), self.now))
+        if record:
+            self.bash_record(session, f"ls {folder}")
+
+    def note_file_evidence(self, session: str, folder: str, name: str) -> None:
+        """Record file-level evidence: ``session``'s transcript names ``folder/name`` now."""
+        self.touched_at[session].setdefault(folder, self.now)
+        tf = self.evidence[session].setdefault(folder, TouchedFolder())
+        tf.file_ev.setdefault(name, []).append(Ev(str(self.transcript(session)), self.now))
 
     def memory(self, project: str) -> str:
         """A project's memory folder, as the resolved path string the ledger is keyed by."""
@@ -203,11 +251,24 @@ class World:
     def append_record(self, session: str, record: dict) -> None:
         """Append one record, timestamped by the fake clock, to the session's transcript."""
         record = {"timestamp": datetime.fromtimestamp(self.now, UTC).isoformat(), "sessionId": session, **record}
-        with self.transcript(session).open("a", encoding="utf-8") as f:
+        t = self.transcript(session)
+        with t.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
+        os.utime(t, (self.now, self.now))  # live sessions look live to deferral (§3 "Deferral (F)")
+
+    def bash_record(self, session: str, command: str) -> None:
+        """Record a Bash tool call in the session's transcript."""
+        self.append_record(session, {
+            "type": "assistant",
+            "cwd": str(self.root),
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": command}},
+            ]},
+        })
 
     def tool_write_record(self, session: str, path: Path) -> None:
-        """Record a Write tool call on ``path`` in the session's transcript."""
+        """Record a Write tool call on ``path`` in the session's transcript (file-level evidence)."""
+        self.note_file_evidence(session, str(path.parent), path.name)
         self.append_record(session, {
             "type": "assistant",
             "cwd": str(self.root),
@@ -230,14 +291,42 @@ class World:
 # ---- events ----
 
 
+def record_gap(rng: random.Random) -> float:
+    """Seconds from a tool call's transcript record to the write it makes (review S5).
+
+    The record is timestamped when the assistant message is written; the file changes
+    when the tool runs, usually within ε but sometimes a minute later (a slow Bash
+    command). A small negative gap (the file's mtime up to 1 s before the record's
+    timestamp) stands for clock granularity; a large one is not plausible.
+    """
+    r = rng.random()
+    if r < 0.15:
+        return -rng.uniform(0.0, 1.0)
+    if r < 0.55:
+        return rng.uniform(0.0, EPSILON)
+    return rng.uniform(EPSILON, 60.0)
+
+
+def with_gap(world: World, gap: float, record: Callable[[], None], write: Callable[[], None]) -> None:
+    """Run ``record`` and ``write`` ``|gap|`` seconds apart: the record first when ``gap ≥ 0``.
+
+    The world clock moves across the gap, so nothing else happens in between.
+    """
+    first, second = (record, write) if gap >= 0 else (write, record)
+    first()
+    world.now += abs(gap)
+    second()
+
+
 def ev_write_tool(world: World, rng: random.Random) -> None:
     """A session writes a memory file with the Write tool, usually in its home folder."""
     session = rng.choice(world.session_ids)
     folder = world.home(session) if rng.random() < 0.8 else rng.choice(world.folders())
     name = rng.choice(FILE_NAMES)
-    world.write(folder, name, session, "main", "tool")
-    world.tool_write_record(session, Path(folder) / name)
-    world.events.append(f"write_tool {session} {world.short(folder)}/{name} v{world.counter}")
+    gap = record_gap(rng)
+    with_gap(world, gap, lambda: world.tool_write_record(session, Path(folder) / name),
+             lambda: world.write(folder, name, session, "main", "tool"))
+    world.events.append(f"write_tool {session} {world.short(folder)}/{name} v{world.counter} gap={gap:+.1f}")
 
 
 def ev_write_unseen(world: World, rng: random.Random) -> None:
@@ -270,9 +359,10 @@ def ev_revert(world: World, rng: random.Random) -> None:
     old_v = world.contents[h].decode().split()[-1]
     if rng.random() < 0.5:
         session = rng.choice(world.session_ids)
-        world.write(folder, name, session, "main", "tool", data=world.contents[h])
-        world.tool_write_record(session, Path(folder) / name)
-        world.events.append(f"revert_tool {session} {world.short(folder)}/{name} to v{old_v}")
+        gap = record_gap(rng)
+        with_gap(world, gap, lambda: world.tool_write_record(session, Path(folder) / name),
+                 lambda: world.write(folder, name, session, "main", "tool", data=world.contents[h]))
+        world.events.append(f"revert_tool {session} {world.short(folder)}/{name} to v{old_v} gap={gap:+.1f}")
     else:
         world.write(folder, name, None, None, "unseen", data=world.contents[h])
         world.events.append(f"revert_unseen {world.short(folder)}/{name} to v{old_v}")
@@ -290,11 +380,78 @@ def ev_delete(world: World, rng: random.Random) -> None:
     world.events.append(f"delete {world.short(folder)}/{name}")
 
 
+def ev_ledger_loss(world: World, rng: random.Random) -> None:
+    """A folder's ledger file disappears (deleted by hand, lost with the state folder)."""
+    folder = rng.choice(world.folders())
+    ledger_path(world.state_dir, Path(folder)).unlink(missing_ok=True)
+    world.ledger_losses[folder].append(world.now)
+    world.events.append(f"ledger_loss {world.short(folder)}")
+
+
+def ev_write_bash(world: World, rng: random.Random) -> None:
+    """A session writes a memory file through Bash, in one of three forms the matcher reads
+    differently: an absolute path (file-level), ``cd`` then a bare name (folder-level, plus
+    file-level in the home folder), or ``python -c`` (folder-level only)."""
+    session = rng.choice(world.session_ids)
+    folder = world.home(session) if rng.random() < 0.8 else rng.choice(world.folders())
+    name = rng.choice(FILE_NAMES)
+    path = Path(folder) / name
+    form = rng.choice(["abs", "cd", "python"])
+
+    def record() -> None:
+        """Append the command's record and note the evidence it gives."""
+        if form == "abs":
+            cmd = f"echo x >> {path}"
+            world.note_file_evidence(session, folder, name)
+        elif form == "cd":
+            cmd = f"cd {folder} && echo x >> {name}"
+            world.touch_folder(session, folder, record=False)
+            if folder == world.home(session):
+                world.note_file_evidence(session, folder, name)
+        else:
+            cmd = f"python3 -c \"open('{path}','a').write('x')\""
+            world.touch_folder(session, folder, record=False)
+        world.bash_record(session, cmd)
+
+    gap = record_gap(rng)
+    with_gap(world, gap, record, lambda: world.write(folder, name, session, "main", "bash"))
+    world.events.append(f"write_bash/{form} {session} {world.short(folder)}/{name} v{world.counter} gap={gap:+.1f}")
+
+
+def ev_rename(world: World, rng: random.Random) -> None:
+    """A session renames a memory file with ``mv`` (the new name keeps the old mtime)."""
+    live = sorted(k for k, h in world.current.items() if h is not None)
+    if not live:
+        world.events.append("rename (nothing)")
+        return
+    folder, name = rng.choice(live)
+    target = rng.choice([n for n in FILE_NAMES if n != name])
+    session = rng.choice(world.session_ids)
+    os.replace(Path(folder) / name, Path(folder) / target)
+    h = world.current[(folder, name)]
+    assert h is not None
+    world.current[(folder, name)] = None
+    world.history[(folder, target)].append(Authorship(h, session, "main", "bash", world.now))
+    world.current[(folder, target)] = h
+    world.last_written = (folder, target)
+    world.touched_at[session].setdefault(folder, world.now)
+    world.note_file_evidence(session, folder, name)
+    world.note_file_evidence(session, folder, target)
+    world.bash_record(session, f"mv {Path(folder) / name} {Path(folder) / target}")
+    world.events.append(f"rename {session} {world.short(folder)}/{name} -> {target}")
+
+
 def do_stop(world: World, session: str) -> None:
-    """Run one Stop of ``session`` through the driver, then the per-Stop invariants."""
+    """Run one Stop of ``session`` through the driver, then the per-Stop invariants.
+
+    A driver whose Stops run asynchronously (``per_stop_checks = False``) is checked
+    only at quiescence: a Stop still in flight has not had its chance yet.
+    """
     world.stops[session].append(world.now)
     world.events.append(f"stop {session}")
     world.driver.stop(world, session)
+    if not getattr(world.driver, "per_stop_checks", True):
+        return
     found = check_invariants(world, world.state_dir, world.log_lines, world.delivered, enabled=PER_STOP)
     world.note_violations([f"after stop #{len(world.events)} ({session}): {v}" for v in found])
 
@@ -304,12 +461,31 @@ def ev_stop(world: World, rng: random.Random) -> None:
     do_stop(world, rng.choice(world.session_ids))
 
 
+def _driver_event(kind: str) -> Callable[[World, random.Random], None]:
+    """An event only an asynchronous driver acts on (``HookDriver.event``); a no-op otherwise."""
+
+    def run(world: World, rng: random.Random) -> None:
+        handler = getattr(world.driver, "event", None)
+        if handler is not None:
+            handler(world, rng, kind)
+
+    run.__doc__ = f"Driver event {kind!r}."
+    return run
+
+
 EVENT_KINDS: dict[str, Callable[[World, random.Random], None]] = {
     "write_tool": ev_write_tool,
     "write_unseen": ev_write_unseen,
     "revert": ev_revert,
     "delete": ev_delete,
     "stop": ev_stop,
+    "ledger_loss": ev_ledger_loss,
+    "write_bash": ev_write_bash,
+    "rename": ev_rename,
+    "second_session": _driver_event("second_session"),
+    "step": _driver_event("step"),
+    "runner_return": _driver_event("runner_return"),
+    "runner_fail": _driver_event("runner_fail"),
 }
 
 
@@ -322,8 +498,8 @@ class DecideDriver:
     Verdicts are scripted from the hash, so runs are deterministic: about half of
     versions get one finding. For about half of those, the Stop "is killed" between
     commit and delivery, so the finding stays ``pending`` for a later Stop (§8 case 10).
-    Touched folders come from the world's ground truth, which stands in for the
-    transcript evidence the real hook derives.
+    Touched folders and their evidence come from the world's ground truth, which stands
+    in for the transcript evidence the real hook derives.
     """
 
     judge = True
@@ -347,7 +523,8 @@ class DecideDriver:
             ledgers[folder] = None if data is None else Ledger.from_json(data)
             role = "touched" if folder in touched else ("home" if folder == world.home(session) else "stat")
             views.append(FolderView(folder, role, list_folder(Path(folder)), ledgers[folder]))
-        decision = decide(DecideInput(session=session, agent=agent, now=world.now, folders=views))
+        decision = decide(DecideInput(session=session, agent=agent, now=world.now, folders=views,
+                                      touched=world.evidence[session], first_ts=world.first_ts[session]))
         world.note_violations(check_decision(world, session, agent, views, decision))
         files = {v.folder: v.files for v in views}
         led = {f: (l if l is not None else Ledger(f, {})) for f, l in ledgers.items()}
@@ -423,6 +600,19 @@ def drop_stale(entry: FileEntry, key: str, clear_judged: bool = True) -> None:
             entry.judged = None
 
 
+class NoEvidenceDriver(DecideDriver):
+    """A broken driver that hides the session's evidence from ``decide``, so first-sight
+    baselines always bind (the binding rule is bypassed); the oracle must catch it."""
+
+    def stop(self, world: World, session: str) -> None:
+        """Run the Stop with the session's evidence hidden."""
+        saved = world.evidence.pop(session, {})
+        try:
+            super().stop(world, session)
+        finally:
+            world.evidence[session] = saved
+
+
 class NeverJudgeDriver(DecideDriver):
     """A broken driver that records everything except verdicts; the oracle must catch it."""
 
@@ -452,21 +642,24 @@ Invariant = Callable[[Observed], list[str]]
 
 
 def inv_i1_prime(o: Observed) -> list[str]:
-    """I1′ (coverage), PR 1 form: no first sight, so a version written through a seen tool
-    by a session that later Stops must be ``judged``.
+    """I1′ (coverage): a version written by a session (a tool, or Bash) that later Stops
+    must be ``judged``, first sight and lost ledgers included (a ``baseline`` is allowed
+    only for versions older than every session, which no session wrote).
 
-    Checked after every Stop as well as at quiescence. Later PRs widen it: Bash writes,
-    ``fails ≥ 1``, live deferrals, the HAIKU_FLOOR budget condition, and the
-    ``baseline`` / ``exempt`` allowances.
+    Checked after every Stop (synchronous drivers) and at quiescence. Later PRs widen it:
+    ``fails ≥ 1``, live deferrals, the HAIKU_FLOOR budget condition, and the ``exempt``
+    allowance.
     """
     out = []
     for (folder, name), cur in sorted(o.world.current.items()):
         if cur is None:
             continue
         a = o.world.history[(folder, name)][-1]  # the write that produced the current content
-        if a.via != "tool" or a.writer_session is None:
+        if a.via not in ("tool", "bash") or a.writer_session is None:
             continue
-        if not any(t > a.at for t in o.world.stops[a.writer_session]):
+        # A lost ledger forgets every verdict; the writer's next Stop restores it.
+        since = max([a.at] + o.world.ledger_losses.get(folder, []))
+        if not any(t > since for t in o.world.stops[a.writer_session]):
             continue
         ledger = o.ledgers.get(folder)
         e = ledger.files.get(name) if ledger else None
@@ -505,7 +698,9 @@ def inv_i2(o: Observed) -> list[str]:
 
 def inv_i3(o: Observed) -> list[str]:
     """I3 (economy): no version judged twice, except a re-audit after the version was
-    written again (a revert to an older hash) and one re-audit of a no-excerpt verdict.
+    written again (a revert to an older hash), one re-audit of a no-excerpt verdict, and
+    a re-audit after the folder's ledger was lost (spec §3 "First sight": redundant
+    re-audits after a lost ledger are accepted).
 
     (The spec's third exception, failed calls, is not a judgment.)
     """
@@ -515,10 +710,14 @@ def inv_i3(o: Observed) -> list[str]:
     out = []
     for (folder, name, h), js in sorted(by_version.items()):
         writes = [a.at for a in o.world.history[(folder, name)] if a.hash == h]
+        losses = o.world.ledger_losses.get(folder, [])
         excerpt_redo_used = False
         for prev, nxt in zip(js, js[1:]):
             if any(prev.at < t <= nxt.at for t in writes):
                 continue  # written again in between: a revert
+            if any(prev.at <= t <= nxt.at for t in losses):
+                excerpt_redo_used = False
+                continue  # the ledger was lost in between: first sight again
             if prev.no_excerpt and not nxt.no_excerpt and not excerpt_redo_used:
                 excerpt_redo_used = True
                 continue
@@ -565,7 +764,45 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
     return out
 
 
-INVARIANTS: dict[str, Invariant] = {"I1′": inv_i1_prime, "I2": inv_i2, "I3": inv_i3, "G7": inv_g7}
+def inv_i1(o: Observed) -> list[str]:
+    """I1 (accounting): every current version is settled (a record at its hash) or was
+    logged ``unclaimed``, ``owed`` or ``deferred`` with its hash."""
+    out = []
+    for (folder, name), cur in sorted(o.world.current.items()):
+        if cur is None:
+            continue
+        ledger = o.ledgers.get(folder)
+        e = ledger.files.get(name) if ledger else None
+        if e is not None and any(r is not None and r.hash == cur for r in (e.judged, e.baseline, e.exempt)):
+            continue
+        h8 = hash8(cur)
+        if any(line.startswith(("unclaimed:", "owed:", "deferred:")) and h8 in line for line in o.log_lines):
+            continue
+        out.append(f"I1 {o.world.short(folder)}/{name} {h8} is neither settled nor logged")
+    return out
+
+
+def inv_claims(o: Observed) -> list[str]:
+    """Claims: at quiescence no live claim is left (every holder has finished)."""
+    out = []
+    for folder, ledger in sorted(o.ledgers.items()):
+        for name, e in sorted((ledger.files if ledger else {}).items()):
+            if e.claim is not None and o.world.now < e.claim.expires + EPSILON:
+                out.append(f"claims {o.world.short(folder)}/{name} still claimed by pid {e.claim.pid}")
+    return out
+
+
+def inv_errors(o: Observed) -> list[str]:
+    """No check failed other than by a scripted runner failure. Covers I4: a lock held at a
+    checkpoint raises ``LockHeldAtCheckpoint``, which the hook logs as ``error:…``."""
+    return [f"error line {line!r}" for line in o.log_lines
+            if line.startswith("error:") and line != "error:ScriptedFailure"]
+
+
+INVARIANTS: dict[str, Invariant] = {
+    "I1′": inv_i1_prime, "I2": inv_i2, "I3": inv_i3, "G7": inv_g7,
+    "I1": inv_i1, "claims": inv_claims, "errors": inv_errors,
+}
 # Checked at quiescence. Later PRs add G5, G10 and claims here, and widen I1′/I2.
 ENABLED: tuple[str, ...] = ("I1′", "I2", "I3", "G7")
 # Checked after every Stop as well.
@@ -586,25 +823,222 @@ def check_invariants(world: World, state_dir: Path, log_lines: list[str], delive
     return out
 
 
-def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40) -> list[str]:
+def run_seed(seed: int, driver: Driver, kinds: Sequence[str], steps: int = 40, first_sight: bool = False,
+             home_touched: frozenset[str] = HOME_TOUCHED) -> list[str]:
     """Run ``steps`` random events from ``kinds`` in a fresh world, then one Stop per
     session, then check; return every violation found during and after the run.
 
+    ``first_sight`` starts the world with no ledgers and a backlog (``World.create``).
     When there are violations, the last message is the event trace, so a failure shows
     how to reproduce it.
     """
     rng = random.Random(seed)
-    world = World.create(driver.root / str(seed), driver)
-    for _ in range(steps):
-        world.tick(rng)
-        EVENT_KINDS[rng.choice(list(kinds))](world, rng)
-    for session in world.session_ids:  # quiesce: every session stops once more
-        world.tick(rng)
-        do_stop(world, session)
+    world = World.create(driver.root / str(seed), driver, first_sight=first_sight, home_touched=home_touched)
+    begin = getattr(driver, "begin", None)
+    if begin is not None:
+        begin(world, seed)
+    try:
+        for _ in range(steps):
+            world.tick(rng)
+            EVENT_KINDS[rng.choice(list(kinds))](world, rng)
+        quiesce = getattr(driver, "quiesce", None)
+        if quiesce is not None:
+            quiesce(world, rng)
+        else:
+            for session in world.session_ids:  # quiesce: every session stops once more
+                world.tick(rng)
+                do_stop(world, session)
+    finally:
+        end = getattr(driver, "end", None)
+        if end is not None:
+            end(world)
     violations = list(world.violations)
-    for v in check_invariants(world, world.state_dir, world.log_lines, world.delivered):
+    enabled = getattr(driver, "invariants", ENABLED)
+    for v in check_invariants(world, world.state_dir, world.log_lines, world.delivered, enabled=enabled):
         if v not in violations:
             violations.append(v)
     if violations:
         violations.append("events: " + "; ".join(world.events))
     return violations
+
+
+# ---- the real hook (Task 3.7) ----
+
+
+class ScriptedFailure(Exception):
+    """The scripted runner's failure (a ``runner_fail`` event); logged ``error:ScriptedFailure``."""
+
+
+class WorldClock(FakeClock):
+    """A FakeClock whose wall time is the world's clock plus whatever the hook slept."""
+
+    def __init__(self, world: World) -> None:
+        """Follow ``world.now``."""
+        super().__init__(start=0.0)
+        self.world = world
+
+    def wall(self) -> float:
+        """The world's time plus the fake sleeps so far."""
+        return self.world.now + self.elapsed
+
+
+class HookDriver:
+    """Drives the real hook: each Stop is ``memory_check.main()`` under the engine switch,
+    run as a ``Scheduler`` worker, so Stops of one or two sessions interleave at checkpoints.
+
+    A Stop runs a few checkpoints when it starts; later ``step``, ``runner_return`` and
+    ``runner_fail`` events move workers on. The scripted runner parks at a ``"runner"``
+    checkpoint until an event releases it. Judgments are recorded by wrapping
+    ``commit_judged``: a verdict counts when its commit succeeds. At the end every worker
+    finishes, then every session Stops in rounds until a round audits nothing (later
+    Stops stand in for what PR 4's batch loop and polling will do within one Stop).
+    """
+
+    per_stop_checks = False
+    # I2 (delivery) joins in PR 4, when the hook delivers stored findings.
+    invariants: tuple[str, ...] = ("I1′", "I1", "I3", "G7", "claims", "errors")
+    QUIESCE_ROUNDS = 8
+
+    def __init__(self, root: Path) -> None:
+        """Build each seed's world under ``root / str(seed)``."""
+        self.root = root
+        self.sched: Scheduler | None = None
+        self.world: World | None = None
+        self.n = 0
+        self.calls = 0
+        self.fail: set[str] = set()
+        # For tests that show the run is not vacuous.
+        self.max_in_flight = 0
+        self.trace: list[str] = []
+        self.log_seen: list[str] = []
+
+    # -- lifecycle --
+
+    def begin(self, world: World, seed: int) -> None:
+        """Install the scheduler and the commit spy for this seed."""
+        self.world = world
+        self.sched = Scheduler(seed, WorldClock(world)).__enter__()
+        self._real_commit = memory_check.commit_judged
+        memory_check.commit_judged = self._commit
+        self.env = {
+            "CC_MEMORY_CHECK_PROJECTS_ROOT": str(world.projects_root),
+            "CC_MEMORY_CHECK_STATE_DIR": str(world.state_dir),
+            "CC_MEMORY_CHECK_ENGINE": "ledger",
+            "HOME": str(world.root / "home"),
+        }
+
+    def end(self, world: World) -> None:
+        """Restore ``commit_judged``, end leftover workers, and collect the log."""
+        memory_check.commit_judged = self._real_commit
+        if self.sched is not None:
+            self.sched.__exit__(None, None, None)
+        log_file = world.state_dir / "memory_check.log"
+        lines = log_file.read_text().splitlines() if log_file.exists() else []
+        world.log_lines[:] = [ln.split("\t", 3)[3] for ln in lines]
+        self.trace, self.log_seen = list(world.events), list(world.log_lines)
+
+    # -- the system under test --
+
+    def _commit(self, entry: FileEntry, nonce: str, disk: DiskFile, at: float, no_excerpt: bool, partial: bool,
+                findings: list[StoredFinding]) -> bool:
+        """``commit_judged``, noting each successful commit as a judgment in the world."""
+        c = entry.claim
+        ok = self._real_commit(entry, nonce, disk, at, no_excerpt, partial, findings)
+        if ok and c is not None and self.world is not None and disk.hash is not None:
+            w = self.world
+            folder = next((f for f in w.folders() if any(a.hash == disk.hash for a in w.history[(f, disk.name)])), "?")
+            w.note_judged(c.session, c.agent, folder, disk.name, disk.hash, no_excerpt)
+        return ok
+
+    def runner(self, prompt: str, cwd: Path, timeout: float) -> str:
+        """The scripted runner: park until released, then fail if told to, else reply.
+
+        About a third of files get one finding, chosen by the scheduler's seeded RNG.
+        """
+        assert self.sched is not None
+        self.calls += 1
+        w = self.sched._by_thread.get(threading.get_ident())
+        memory_check._checkpoint("runner")
+        if w is not None and w.name in self.fail:
+            self.fail.discard(w.name)
+            raise ScriptedFailure()
+        section = prompt.split("=== WRITTEN MEMORY ===", 1)[-1].split("=== ALL FILES", 1)[0]
+        paths = [ln[4:-4] for ln in section.splitlines() if ln.startswith("--- ") and ln.endswith(" ---")]
+        issues = [{"file": p, "category": "overclaim", "problem": "scripted"} for p in paths
+                  if self.sched.rng.random() < 0.33]
+        return json.dumps({"issues": issues})
+
+    # -- driver interface --
+
+    def stop(self, world: World, session: str) -> None:
+        """Start a Stop of ``session`` as a worker and run it a few checkpoints (maybe to the end)."""
+        assert self.sched is not None
+        self.n += 1
+        name = f"{session}#{self.n}"
+        hook_input = {"session_id": session, "transcript_path": str(world.transcript(session)),
+                      "hook_event_name": "Stop", "cwd": str(world.root)}
+        rt = self.sched.runtime(name)
+        now = world.now
+
+        def run() -> int:
+            return memory_check.main(io.StringIO(json.dumps(hook_input)), io.StringIO(), self.env, now,
+                                     self.runner, stderr=io.StringIO(), rt=rt)
+
+        self.sched.spawn(name, run)
+        self.max_in_flight = max(self.max_in_flight, len(self._in_flight()))
+        for _ in range(self.sched.rng.randint(0, 8)):
+            if self._advance(name) is None:
+                break
+
+    def _advance(self, name: str) -> str | None:
+        """Step worker ``name`` once unless it is finished or parked in the runner."""
+        assert self.sched is not None
+        w = self.sched.workers[name]
+        if not w.runnable or w.at == "runner":
+            return None
+        return self.sched.step(name)
+
+    def _in_flight(self) -> list[str]:
+        """Names of the workers still running, in order."""
+        assert self.sched is not None
+        return sorted(n for n, w in self.sched.workers.items() if w.runnable)
+
+    def event(self, world: World, rng: random.Random, kind: str) -> None:
+        """``step``, ``runner_return``, ``runner_fail`` or ``second_session``."""
+        assert self.sched is not None
+        live = self._in_flight()
+        if kind == "second_session":
+            busy = {n.split("#")[0] for n in live}
+            free = [s for s in world.session_ids if s not in busy]
+            if live and free:
+                do_stop(world, rng.choice(free))
+            else:
+                world.events.append("second_session (none)")
+            return
+        if kind == "step":
+            movable = [n for n in live if self.sched.workers[n].at != "runner"]
+            if movable:
+                name = rng.choice(movable)
+                world.events.append(f"step {name} -> {self._advance(name)}")
+            return
+        parked = [n for n in live if self.sched.workers[n].at == "runner"]
+        if not parked:
+            world.events.append(f"{kind} (none)")
+            return
+        name = rng.choice(parked)
+        if kind == "runner_fail":
+            self.fail.add(name)
+        world.events.append(f"{kind} {name} -> {self.sched.step(name)}")
+
+    def quiesce(self, world: World, rng: random.Random) -> None:
+        """Finish every worker, then Stop every session in rounds until nothing is audited."""
+        assert self.sched is not None
+        self.sched.run_all()
+        for _ in range(self.QUIESCE_ROUNDS):
+            before = (self.calls, len(world.judgments))
+            for session in world.session_ids:
+                world.tick(rng)
+                do_stop(world, session)
+                self.sched.run_all()
+            if (self.calls, len(world.judgments)) == before:
+                break

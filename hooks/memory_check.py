@@ -12,12 +12,14 @@ findings and adjusts the memory. Everything else is silent.
 """
 
 import dataclasses
+import functools
 import hashlib
 import json
 import math
 import os
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -28,7 +30,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import Any, Literal, Self, TextIO
@@ -946,7 +948,7 @@ def install_terminate_handler() -> None:
 # ==== Ledger engine ====
 # The v0.4.0 audit model: what needs auditing is computed from the disk at every Stop,
 # each file version is audited once, and findings are stored until delivered. Built up
-# over several PRs; nothing in this section is called from main() yet.
+# over several PRs; main() runs it only for a Stop with CC_MEMORY_CHECK_ENGINE=ledger.
 
 # ---- state ----
 
@@ -1243,6 +1245,19 @@ class TouchedFolder(_Json):
             file_ev={_json_value(k, "str", "file_ev"): _list_of(file_ev, k, Ev) for k in file_ev},
         )
 
+    def folder_level(self) -> list[Ev]:
+        """Folder-level evidence as the binding rule reads it (the excerpt choice does not).
+
+        Every file-level hit counts as folder-level evidence for its folder too: the
+        record is timestamped before its write lands (sometimes by more than ε), and a
+        hit's name need not be the file's (``{a,b}.md``, a case variant on a
+        case-insensitive disk). Review B1/S1 of PR 3.
+        """
+        out = list(self.folder_ev)
+        for evs in self.file_ev.values():
+            out += evs
+        return out
+
 
 @dataclass
 class SessionRec(_Json):
@@ -1255,6 +1270,9 @@ class SessionRec(_Json):
     anchor: str | None = None
     first_ts: float | None = None
     touched: dict[str, TouchedFolder] = field(default_factory=dict)
+    # A first-sight rescan from byte 0 is under way across Stops (a partial scan, review
+    # S2): continue it from ``offset`` rather than restarting it at 0.
+    rescanning: bool = False
 
     @classmethod
     def from_json(cls, d: dict) -> Self:
@@ -1269,6 +1287,7 @@ class SessionRec(_Json):
             anchor=_field(d, "anchor", "str?", None),
             first_ts=_field(d, "first_ts", "float?", None),
             touched={_json_value(k, "str", "touched"): TouchedFolder.from_json(v) for k, v in touched.items()},
+            rescanning=_field(d, "rescanning", "bool", False),
         )
 
 
@@ -1479,6 +1498,8 @@ class Decision:
     owed: list[OwedItem] = field(default_factory=list)
     claimed_elsewhere: list[OwedItem] = field(default_factory=list)
     deferred: list[OwedItem] = field(default_factory=list)
+    # The deferred items not yet logged as deferred at their hash (``deferred_logged``).
+    deferred_new: list[OwedItem] = field(default_factory=list)
     # (folder, name, hash): only versions not yet logged as unclaimed at that hash.
     unclaimed: list[tuple[str, str, str]] = field(default_factory=list)
     gone: list[tuple[str, str]] = field(default_factory=list)
@@ -1498,12 +1519,11 @@ class Decision:
         is a file under another process's claim must still poll that claim and take the
         file over when the holder dies or its claim expires (spec §3 step 5, §8 case 5).
 
-        Deferred items don't count either. Until Task 3.4 adds deferral, ``decide``
-        never produces any; that task adds the rule that a deferral not yet logged at
-        its hash does count.
+        Deferred items count only until they are logged at their hash
+        (``deferred_new``): a deferral is re-evaluated at every Stop, silently.
         """
         return not (
-            self.owed or self.unclaimed or self.gone or self.unreadable
+            self.owed or self.unclaimed or self.gone or self.unreadable or self.deferred_new
             or self.baseline_new or self.deliverable or self.stale_findings
         )
 
@@ -1537,16 +1557,96 @@ def record_judged(
     entry.fails_hash = None
 
 
+RecordKind = Literal["baseline", "exempt", "judged"]
+
+
+def record_binds(
+    kind: RecordKind, rec: VersionRec, no_excerpt: bool, file_ev: list[Ev], folder_ev: list[Ev], first_ts: float | None
+) -> bool:
+    """Whether a record settles its version for a session with this evidence (§3 "When a record does not bind").
+
+    A ``baseline``, an ``exempt``, or a no-excerpt ``judged`` record does not bind a
+    session that may have written the version: (a) it has file-level evidence at or
+    after ``rec.mtime − WRITE_LAG`` (a write lands up to that long after its record);
+    or (b), for ``baseline``/``exempt`` only, it has
+    folder-level evidence at or before ``rec.mtime + ε`` and its first record is at or
+    before ``rec.mtime``. A ``judged`` record made with an excerpt always binds.
+    Callers pass ``TouchedFolder.folder_level()`` as ``folder_ev``, so a file-level hit
+    whose record came more than ε before the write still unbinds by (b).
+    """
+    if kind == "judged" and not no_excerpt:
+        return True
+    if any(e.ts >= rec.mtime - WRITE_LAG for e in file_ev):
+        return False
+    if kind != "judged" and first_ts is not None and first_ts <= rec.mtime:
+        if any(e.ts <= rec.mtime + EPSILON for e in folder_ev):
+            return False
+    return True
+
+
+def settled_for(entry: FileEntry, disk: DiskFile, tf: TouchedFolder | None, first_ts: float | None) -> bool:
+    """``is_settled`` plus the binding rule, for a file in a folder this session touched.
+
+    Some record must be at the disk's hash *and* bind this session (``record_binds``).
+    ``tf`` is this session's evidence for the file's folder (None: no evidence).
+    """
+    if disk.hash is None:
+        return False
+    file_ev = tf.file_ev.get(disk.name, []) if tf is not None else []
+    folder_ev = tf.folder_level() if tf is not None else []
+    recs: list[tuple[RecordKind, VersionRec | None, bool]] = [
+        ("judged", entry.judged, entry.judged.no_excerpt if entry.judged else False),
+        ("baseline", entry.baseline, False),
+        ("exempt", entry.exempt, False),
+    ]
+    return any(
+        rec is not None and rec.hash == disk.hash and record_binds(kind, rec, nx, file_ev, folder_ev, first_ts)
+        for kind, rec, nx in recs
+    )
+
+
+def choose_excerpt(file_ev: list[Ev], folder_ev: list[Ev], mtime: float) -> Ev | None:
+    """The evidence whose transcript is the excerpt (§3 Excerpt).
+
+    The latest file-level evidence; else the latest folder-level evidence timestamped
+    at or before ``mtime + ε``; else None (the file is audited with no excerpt).
+    """
+    if file_ev:
+        return max(file_ev, key=lambda e: e.ts)
+    usable = [e for e in folder_ev if e.ts <= mtime + EPSILON]
+    return max(usable, key=lambda e: e.ts) if usable else None
+
+
+def folder_roles(
+    home: Path | None, extra: Path | None, touched: Iterable[str], ledgered: Iterable[str]
+) -> dict[str, FolderRole]:
+    """Each covered folder's role: ``touched``; else ``home`` (the home and extra folders); else ``stat``.
+
+    ``stat`` folders are every other folder that has a ledger.
+    """
+    roles: dict[str, FolderRole] = {str(f): "touched" for f in touched}
+    for f in (home, extra):
+        if f is not None:
+            roles.setdefault(str(f), "home")
+    for f in ledgered:
+        roles.setdefault(str(f), "stat")
+    return roles
+
+
 def decide(inp: DecideInput) -> Decision:
     """Compute what this check owes, logs and delivers. Pure: no I/O, no clock reads.
 
     Folders are visited in input order and files in name order, so the output is
-    deterministic.
+    deterministic. In a touched folder, a version is settled only by a record that
+    binds this session (``settled_for``). First sight records every file as a
+    baseline and then applies the same rule to those baselines, so a file this
+    session may have written is owed at once (§3 "First sight").
     """
     d = Decision()
     for view in inp.folders:
         first_sight = view.ledger is None
         entries = {} if view.ledger is None else view.ledger.files
+        tf = inp.touched.get(view.folder) if view.role == "touched" else None
         for name in sorted(view.files):
             disk = view.files[name]
             entry = entries.get(name)
@@ -1557,15 +1657,24 @@ def decide(inp: DecideInput) -> Decision:
                     d.unreadable.append((view.folder, name))
                 continue
             if first_sight:
-                # Accept what is there now unaudited (G11); settled from here on.
-                d.baseline_new.append((view.folder, name, VersionRec(disk.hash, disk.mtime, disk.size)))
-                continue
+                # Accept what is there now unaudited (G11); settled from here on, unless
+                # it does not bind this session (then it is owed, below).
+                base = VersionRec(disk.hash, disk.mtime, disk.size)
+                d.baseline_new.append((view.folder, name, base))
+                if view.role != "touched" or settled_for(FileEntry(baseline=base), disk, tf, inp.first_ts):
+                    continue
             if entry is not None:
                 _findings_to_act_on(inp, view.folder, name, entry, disk.hash, d)
-            if entry is not None and is_settled(entry, disk):
-                continue
+                settled = settled_for(entry, disk, tf, inp.first_ts) if view.role == "touched" else is_settled(entry, disk)
+                if settled:
+                    continue
             if view.role == "touched":
-                item = OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=None)
+                file_ev = tf.file_ev.get(name, []) if tf is not None else []
+                # Only real folder-level hits choose an excerpt: another file's write record
+                # is no conversation about this file (decision B audits it without one).
+                folder_ev = tf.folder_ev if tf is not None else []
+                excerpt = choose_excerpt(file_ev, folder_ev, disk.mtime)
+                item = OwedItem(view.folder, name, disk.hash, disk.mtime, disk.size, excerpt=excerpt)
                 claim = entry.claim if entry is not None else None
                 if (
                     claim is not None and claim.hash == disk.hash and claim.pid != inp.pid
@@ -1573,6 +1682,12 @@ def decide(inp: DecideInput) -> Decision:
                 ):
                     # Another check is auditing this very version; poll it (step 5).
                     d.claimed_elsewhere.append(item)
+                elif not file_ev and inp.writer_elsewhere(view.folder, name, disk.mtime):
+                    # No file-level evidence here, but a live session wrote it: leave it
+                    # to that session, which has the conversation (§3 "Deferral (F)").
+                    d.deferred.append(item)
+                    if entry is None or entry.deferred_logged != disk.hash:
+                        d.deferred_new.append(item)
                 else:
                     d.owed.append(item)
             elif entry is None or entry.unclaimed_logged != disk.hash:
@@ -1716,18 +1831,30 @@ def short_lock(path: Path, rt: Runtime, wait: float = SHORT_LOCK_WAIT) -> Iterat
         os.close(fd)
 
 
-def update_ledger[T](state_dir: Path, folder: Path, fn: Callable[[Ledger], T], rt: Runtime) -> T:
+def update_ledger[T](
+    state_dir: Path,
+    folder: Path,
+    fn: Callable[[Ledger], T],
+    rt: Runtime,
+    *,
+    missing: Callable[[], T] | None = None,
+    wait: float = SHORT_LOCK_WAIT,
+) -> T:
     """Read-modify-write one folder's ledger under its lock; return ``fn``'s result.
 
-    A missing ledger starts as ``Ledger(str(folder), {})``. If ``fn`` raises, nothing
-    is saved. A corrupt ledger raises ``CorruptState`` before ``fn`` runs; the caller
-    decides whether to quarantine it. Like ``short_lock``, it raises ``LockBusy`` and
-    ``OSError`` (lock or save failed; the old ledger is left intact), which callers must
-    catch and turn into "log, exit 0" (G3).
+    A missing ledger starts as ``Ledger(str(folder), {})``, unless ``missing`` is given:
+    then nothing is created and ``missing()`` is returned (a commit or release must not
+    recreate a ledger that was lost meanwhile). If ``fn`` raises, nothing is saved. A
+    corrupt ledger raises ``CorruptState`` before ``fn`` runs; the caller decides
+    whether to quarantine it. Like ``short_lock`` (``wait`` is its wait), it raises
+    ``LockBusy`` and ``OSError`` (lock or save failed; the old ledger is left intact),
+    which callers must catch and turn into "log, exit 0" (G3).
     """
     path = ledger_path(state_dir, folder)
-    with short_lock(lock_for(path), rt):
+    with short_lock(lock_for(path), rt, wait):
         data = load_state(path)
+        if data is None and missing is not None:
+            return missing()
         ledger = Ledger(str(folder), {}) if data is None else Ledger.from_json(data)
         result = fn(ledger)
         save_state(path, ledger.to_json())
@@ -1756,6 +1883,13 @@ def update_session[T](
 
 # ε: tolerance when comparing wall-clock times (claim expiry, record timestamps vs mtimes).
 EPSILON = 2.0
+# The longest plausible delay, in seconds, between a ``tool_use`` record's timestamp and
+# the write it makes landing on disk: roughly one long tool call. Used only where the
+# question is "may this record have written this version?": deferral to a live writer
+# (F, ``writer_elsewhere``) and rule (a) of "When a record does not bind"
+# (``record_binds``, which F8 relies on). Everywhere else ε applies. A write landing later
+# than this is audited without its conversation (accepted: it costs excerpt quality only).
+WRITE_LAG = 120.0
 
 
 @dataclass(frozen=True)
@@ -1924,6 +2058,1288 @@ def claim_owed(
     return update_ledger(state_dir, folder, fn, rt)
 
 
+# ---- matcher ----
+
+
+@dataclass(frozen=True)
+class MemoryFolders:
+    """The memory folders a check knows about, every path resolved (symlinks followed).
+
+    ``home`` is the session's home folder (``transcript_path.parent / "memory"``) and
+    ``extra`` the ``CC_MEMORY_CHECK_MEMORY_DIR`` folder; either may be None. ``all`` is
+    every existing ``<projects_root>/*/memory`` folder, plus ``extra`` and ``home``.
+    ``spellings`` pairs each folder with every way it was written (as found and as
+    resolved), for the substring fallback. ``root`` is the resolved projects root: a
+    path of the form ``<root>/<project>/memory[/…]`` hits that folder even before it
+    exists (review S4), so a write that creates it later is not lost.
+    """
+
+    home: Path | None
+    extra: Path | None
+    all: tuple[Path, ...]
+    spellings: tuple[tuple[str, Path], ...] = ()
+    root: Path | None = None
+    # The projects root as written and as resolved, for the substring fallback.
+    root_spellings: tuple[str, ...] = ()
+
+    @functools.cached_property
+    def prefixes(self) -> tuple[tuple[str, str], ...]:
+        """Each folder as a string, with the prefix every path inside it starts with."""
+        return tuple((str(f), str(f).rstrip("/") + "/") for f in self.all)
+
+    @functools.cached_property
+    def root_patterns(self) -> tuple[re.Pattern[str], ...]:
+        """For each root spelling: ``<root>/<project>/memory`` in free text (group 1: the project)."""
+        return tuple(
+            re.compile(re.escape(sp.rstrip("/")) + r"/([^/\s'\"`;|&()<>,=]+)/memory(?![^/\s'\"`;|&()<>,=])")
+            for sp in self.root_spellings if sp
+        )
+
+    def under_root(self, folder: str) -> bool:
+        """True if ``folder`` is ``<root>/<project>/memory``: a scan names it whether or not it exists."""
+        if self.root is None:
+            return False
+        head, name = os.path.split(folder)
+        return name == "memory" and os.path.dirname(head) == str(self.root)
+
+
+@dataclass(frozen=True)
+class Hit:
+    """A matcher hit on a memory folder; ``name is None`` means a folder-level hit."""
+
+    folder: str
+    name: str | None
+
+
+def _realpath(p: str | Path) -> Path | None:
+    """``os.path.realpath`` as a Path; None for a path the OS rejects (e.g. a null byte)."""
+    try:
+        return Path(os.path.realpath(p))
+    except (OSError, ValueError):
+        return None
+
+
+def memory_folders(projects_root: Path, extra: Path | None, home: Path | None) -> MemoryFolders:
+    """Find the memory folders: every ``<projects_root>/*/memory`` that exists, plus ``extra`` and ``home``.
+
+    ``home`` is included even before it exists, so the write that creates it is seen.
+    A projects root that is missing or unreadable contributes no folders.
+    """
+    written: list[Path] = []
+    try:
+        written = sorted(p for p in projects_root.glob("*/memory") if p.is_dir())
+    except OSError:
+        written = []
+    found: dict[Path, None] = {}
+    spellings: dict[tuple[str, Path], None] = {}
+    r_extra = _realpath(extra) if extra is not None else None
+    r_home = _realpath(home) if home is not None else None
+    for w, r in [(w, _realpath(w)) for w in written] + [(extra, r_extra), (home, r_home)]:
+        if w is None or r is None:
+            continue
+        found[r] = None
+        spellings[(str(w), r)] = None
+        spellings[(str(r), r)] = None
+    r_root = _realpath(projects_root)
+    root_spellings = tuple(dict.fromkeys([str(projects_root)] + ([str(r_root)] if r_root else [])))
+    return MemoryFolders(r_home, r_extra, tuple(found), tuple(spellings), r_root, root_spellings)
+
+
+def tool_input_strings(obj: Any) -> Iterator[str]:
+    """Every string value in a ``tool_use`` input, recursively (dict values and list items)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from tool_input_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from tool_input_strings(v)
+
+
+_GLOB_CHARS = frozenset("*?[")
+# $HOME, ${HOME}, $CLAUDE_CONFIG_DIR, ${CLAUDE_CONFIG_DIR}; the bare forms must end the name.
+_VAR_RE = re.compile(r"\$\{(HOME|CLAUDE_CONFIG_DIR)\}|\$(HOME|CLAUDE_CONFIG_DIR)(?![A-Za-z0-9_])")
+# A leading "~" (alone or before "/"), at the start or after a separator, in raw text.
+_TILDE_RE = re.compile(r"(?:^|(?<=[\s'\"=:;|&(<>]))~(?=/|$|[\s'\"])", re.MULTILINE)
+
+
+def _expand_vars(s: str, env: Mapping[str, str]) -> str:
+    """Expand ``~``, ``$HOME``, ``${HOME}`` and ``$CLAUDE_CONFIG_DIR`` from ``env``; others stay."""
+
+    def var(m: re.Match[str]) -> str:
+        """The variable's value from ``env``; unset or empty leaves the text as written."""
+        value = env.get(m.group(1) or m.group(2))
+        return value if value else m.group(0)
+
+    s = _VAR_RE.sub(var, s)
+    home = env.get("HOME")
+    return _TILDE_RE.sub(lambda m: home, s) if home else s
+
+
+def _tokens(s: str) -> list[str]:
+    """Shell-like tokens of ``s``: shlex, with operators (``;``, ``>>``, ``&&`` …) split off.
+
+    Raises ValueError when shlex can't parse ``s`` (unbalanced quotes, most heredocs).
+    """
+    lex = shlex.shlex(s, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def _path_hits(r: Path, mf: MemoryFolders, file_level: bool) -> set[Hit]:
+    """Hits for a resolved path: a direct ``*.md`` child is file-level (if allowed), else folder-level.
+
+    Compares strings, not ``Path`` objects: this runs per token per folder, and
+    ``folder in r.parents`` made step 1 take a minute on long transcripts (review S2).
+    Both sides are ``realpath`` results, so string prefixes compare the same paths.
+    """
+    s = str(r)
+    parent, name = os.path.split(s)
+    hits: set[Hit] = set()
+    for folder, prefix in mf.prefixes:
+        if s != folder and not s.startswith(prefix):
+            continue
+        if file_level and parent == folder and name.endswith(".md"):
+            hits.add(Hit(folder, name))
+        else:
+            hits.add(Hit(folder, None))
+    if not hits and mf.root is not None:
+        # <root>/<project>/memory[/…] for a project whose memory folder doesn't exist yet.
+        root = str(mf.root).rstrip("/") + "/"
+        if s.startswith(root):
+            parts = s[len(root):].split("/")
+            if len(parts) >= 2 and parts[1] == "memory" and parts[0] not in ("", ".", ".."):
+                folder = root + parts[0] + "/memory"
+                if file_level and len(parts) == 3 and parts[2].endswith(".md"):
+                    hits.add(Hit(folder, parts[2]))
+                else:
+                    hits.add(Hit(folder, None))
+    return hits
+
+
+def _token_hits(tok: str, cwd: Path | None, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Hits for one token, by the rules of spec §3 "Evidence matcher" (steps 2–4)."""
+    t = _expand_vars(tok, env)
+    if not t or "\n" in t or "\x00" in t:
+        return set()
+    if "/" not in t and t not in (".", ".."):
+        # A bare filename: file-level only in the home and extra folders, and only if it exists there.
+        hits = {
+            Hit(str(f), t)
+            for f in (mf.home, mf.extra)
+            if f is not None and t.endswith(".md") and not (_GLOB_CHARS & set(t)) and os.path.isfile(f / t)
+        }
+        # It may still name a folder relative to the cwd (``ls memory``): folder-level only.
+        if cwd is not None and not (_GLOB_CHARS & set(t)):
+            r = _realpath(cwd / t)
+            if r is not None:
+                hits |= {Hit(h.folder, None) for h in _path_hits(r, mf, file_level=False)}
+        return hits
+    glob_at = min((i for i, c in enumerate(t) if c in _GLOB_CHARS), default=None)
+    if glob_at is not None:
+        # A glob counts by the folder its directory part (before the first glob) names.
+        t = t[: t.rfind("/", 0, glob_at) + 1] or "."
+    p = Path(t)
+    if not p.is_absolute():
+        if cwd is None:
+            return set()
+        p = cwd / p
+    r = _realpath(p)
+    if r is None:
+        return set()
+    return _path_hits(r, mf, file_level=glob_at is None)
+
+
+def _folder_pattern(spelling: str) -> re.Pattern[str]:
+    """A folder path as written, not followed by more of a file name (``/memory`` vs ``/memory-old``)."""
+    return re.compile(re.escape(spelling.rstrip("/")) + r"(?![^/\s'\"`;|&()<>,=])")
+
+
+def _substring_hits(s: str, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Folder-level hits for every folder whose path (as written or resolved) appears in ``s``."""
+    text = _expand_vars(s, env)
+    spellings = mf.spellings or tuple((str(f), f) for f in mf.all)
+    hits = {Hit(str(f), None) for sp, f in spellings if sp and _folder_pattern(sp).search(text)}
+    if mf.root is not None:
+        # A project's memory folder that doesn't exist yet (review S4).
+        for pat in mf.root_patterns:
+            for m in pat.finditer(text):
+                folder = os.path.join(str(mf.root), m.group(1), "memory")
+                if m.group(1) not in (".", "..") and not os.path.lexists(folder):
+                    hits.add(Hit(folder, None))
+    return hits
+
+
+def _needles(mf: MemoryFolders) -> tuple[str, ...]:
+    """Substrings one of which every string that can hit must contain (a cheap pre-filter)."""
+    names = {f.name for f in mf.all} | {Path(sp).name for sp, _ in mf.spellings}
+    return tuple(sorted({n for n in names if n} | {".md", "~", "$"}))
+
+
+def match_string(s: str, cwd: Path | None, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Every hit in one string from a ``tool_use`` input (spec §3 "Evidence matcher").
+
+    Tokenises with shlex. A token that resolves into a folder hits it (a direct
+    ``*.md`` child file-level); a token that does not, but contains a folder's path,
+    is a folder-level hit (``python -c "open('…')"``). When shlex fails, the whole
+    string gets that substring test. The whole string, when it is one line, is also
+    tried as a single path, so an unquoted ``file_path`` with spaces still names its
+    file. Bare filenames follow ``_token_hits``. Never raises on odd input.
+    """
+    if not s or not any(n in s for n in _needles(mf)):
+        return set()
+    try:
+        tokens = _tokens(s)
+    except ValueError:
+        return _substring_hits(s, mf, env)
+    hits: set[Hit] = set()
+    for tok in tokens:
+        th = _token_hits(tok, cwd, mf, env)
+        hits |= th if th else _substring_hits(tok, mf, env)
+    whole = s.strip()
+    if whole and "\n" not in whole and whole not in tokens:
+        hits |= _token_hits(whole, cwd, mf, env)
+    return hits
+
+
+def record_hits(rec: dict, mf: MemoryFolders, env: Mapping[str, str]) -> set[Hit]:
+    """Every hit in one transcript record.
+
+    Every string in every ``tool_use`` input of an assistant record, whatever the tool,
+    plus a folder-level hit when the record's ``cwd`` is inside a memory folder (any
+    record type, with or without tool use).
+    """
+    hits: set[Hit] = set()
+    raw_cwd = rec.get("cwd")
+    cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and os.path.isabs(raw_cwd) else None
+    if cwd is not None:
+        r = _realpath(cwd)
+        if r is not None:
+            hits |= _path_hits(r, mf, file_level=False)
+    if rec.get("type") != "assistant":
+        return hits
+    content = _content(rec)
+    if not isinstance(content, list):
+        return hits
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            for s in tool_input_strings(block.get("input")):
+                hits |= match_string(s, cwd, mf, env)
+    return hits
+
+
+# ---- scan ----
+
+# Read the anchor line backwards in chunks of this many bytes.
+_ANCHOR_CHUNK = 65_536
+
+
+def _parse_ts(rec: dict) -> float | None:
+    """A record's ISO-8601 ``timestamp`` as epoch seconds (naive means UTC); None if missing or bad."""
+    raw = rec.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def record_ts(rec: dict, fallback: float) -> float:
+    """A record's timestamp, or ``fallback`` (callers pass the scan's wall time) if missing or bad.
+
+    A late fallback fails toward auditing: evidence that looks recent unbinds records.
+    """
+    ts = _parse_ts(rec)
+    return fallback if ts is None else ts
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """One ``scan_delta`` result.
+
+    ``offset`` and ``anchor`` are where the next scan starts. ``first_ts`` is the first
+    record timestamp when the scan started at byte 0, else None. ``unscanned_bytes`` is
+    the file's size minus where this scan started (the advance rule in Task 3.6).
+    """
+
+    records: list[dict]
+    offset: int
+    anchor: str | None
+    first_ts: float | None
+    rescanned: bool
+    unscanned_bytes: int
+    # Byte offset just past each record's line, one per record (for a partial scan).
+    ends: list[int] = field(default_factory=list)
+    # The byte offset this scan started at.
+    start: int = 0
+
+
+def _sha(data: bytes) -> str:
+    """sha256 hex digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _anchor_before(f: Any, offset: int) -> str | None:
+    """sha256 of the complete line ending at ``offset`` (newline included); None if there is none.
+
+    Reads backwards in chunks, so a long line costs only its own length.
+    """
+    if offset <= 0:
+        return None
+    f.seek(offset - 1)
+    if f.read(1) != b"\n":
+        return None  # the offset is not at a line boundary
+    buf, pos = b"", offset
+    while pos > 0:
+        start = max(0, pos - _ANCHOR_CHUNK)
+        f.seek(start)
+        buf = f.read(pos - start) + buf
+        pos = start
+        i = buf.rfind(b"\n", 0, len(buf) - 1)
+        if i != -1:
+            return _sha(buf[i + 1 :])
+    return _sha(buf)
+
+
+def scan_delta(
+    path: Path, offset: int, anchor: str | None, keep: Callable[[bytes], bool] | None = None
+) -> ScanResult:
+    """Read the transcript's complete lines from ``offset`` on.
+
+    ``anchor`` is the sha256 of the last complete line before ``offset``. If the file is
+    now shorter than ``offset``, or that line changed (the transcript was rewritten),
+    the scan restarts at 0 with ``rescanned=True``: a stale offset must never skip
+    records. A half-written last line is left for the next scan. ``keep``, if given, is
+    a cheap byte-level test; lines failing it are not parsed (``first_ts`` still is).
+    Raises OSError if the file can't be read.
+    """
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        start, rescanned = offset, False
+        if offset < 0 or offset > size or (offset > 0 and (anchor is None or _anchor_before(f, offset) != anchor)):
+            start, rescanned = 0, True
+        f.seek(start)
+        data = f.read(size - start)
+    end = data.rfind(b"\n")
+    if end == -1:
+        return ScanResult([], start, anchor if not rescanned else None, None, rescanned, size - start, [], start)
+    chunk = data[: end + 1]
+    lines = chunk.split(b"\n")[:-1]
+    records: list[dict] = []
+    ends: list[int] = []
+    first_ts: float | None = None
+    pos = start
+    for raw in lines:
+        pos += len(raw) + 1
+        if start == 0 and first_ts is None:
+            rec = _parse_line(raw)
+            first_ts = _parse_ts(rec) if rec is not None else None
+            if rec is not None and (keep is None or keep(raw)):
+                records.append(rec)
+                ends.append(pos)
+            continue
+        if keep is not None and not keep(raw):
+            continue
+        rec = _parse_line(raw)
+        if rec is not None:
+            records.append(rec)
+            ends.append(pos)
+    last = chunk[chunk.rfind(b"\n", 0, len(chunk) - 1) + 1 :]
+    return ScanResult(records, start + end + 1, _sha(last), first_ts, rescanned, size - start, ends, start)
+
+
+def evidence_from(
+    records: list[dict], transcript: str, agent: str, mf: MemoryFolders, env: Mapping[str, str], now: float
+) -> dict[str, TouchedFolder]:
+    """The evidence in ``records``, by folder: file-level hits by file name, folder-level hits apart.
+
+    Each hit becomes ``Ev(transcript, record_ts(rec, now), agent)``; duplicates collapse.
+    """
+    return evidence_until(records, transcript, agent, mf, env, now)[0]
+
+
+# Check the clock every this many records while extracting evidence (step 1's deadline).
+_EVIDENCE_CLOCK_EVERY = 64
+
+
+def evidence_until(
+    records: list[dict], transcript: str, agent: str, mf: MemoryFolders, env: Mapping[str, str], now: float,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[dict[str, TouchedFolder], int]:
+    """``evidence_from``, stopping early once ``should_stop()`` is true; also returns how
+    many records were read (all of them unless it stopped).
+
+    ``should_stop`` is asked after every ``_EVIDENCE_CLOCK_EVERY`` records, so each call
+    reads at least that many (or all): a Stop that runs out of time still makes progress.
+    Evidence per list is bounded as in ``merge_touched``.
+    """
+    out: dict[str, TouchedFolder] = {}
+    for i, rec in enumerate(records):
+        if should_stop is not None and i and i % _EVIDENCE_CLOCK_EVERY == 0 and should_stop():
+            return out, i
+        hits = record_hits(rec, mf, env)
+        if not hits:
+            continue
+        e = Ev(transcript, record_ts(rec, now), agent)
+        new: dict[str, TouchedFolder] = {}
+        for h in hits:
+            tf = new.setdefault(h.folder, TouchedFolder())
+            if h.name is None:
+                tf.folder_ev.append(e)
+            else:
+                tf.file_ev.setdefault(h.name, []).append(e)
+        merge_touched(out, new)
+    return out, len(records)
+
+
+# Evidence kept per list in a session record: per folder (folder-level) and per file
+# name (file-level). Review N3: a session whose cwd is in a memory folder adds one per
+# record. The binding rule needs the newest (rule a: ``ts ≥ mtime − ε``) and the oldest
+# (rule b: ``ts ≤ mtime + ε``) entry of a list; both are always kept. Every entry of a
+# session record names the same transcript, so a dropped middle entry changes no excerpt's
+# conversation, only which timestamp the excerpt is chosen by.
+SESSION_EVIDENCE_KEEP = 32
+
+
+def _bounded(evs: list[Ev]) -> list[Ev]:
+    """``evs`` sorted by time, duplicates dropped, cut to the oldest plus the newest
+    ``SESSION_EVIDENCE_KEEP − 1`` entries."""
+    out = sorted(set(evs), key=lambda e: (e.ts, e.transcript, e.agent or ""))
+    if len(out) > SESSION_EVIDENCE_KEEP:
+        out = out[:1] + out[-(SESSION_EVIDENCE_KEEP - 1):]
+    return out
+
+
+def merge_touched(into: dict[str, TouchedFolder], new: dict[str, TouchedFolder]) -> bool:
+    """Merge ``new`` evidence into ``into`` without duplicates, bounded (``_bounded``);
+    True if anything was added.
+
+    A folder that was not in ``into`` counts as an addition even with no records. An
+    entry that is dropped at once by the bound (older than every kept one but the
+    oldest) is not an addition.
+    """
+    added = False
+    for folder, tf in new.items():
+        if folder not in into:
+            into[folder] = TouchedFolder()
+            added = True
+        dst = into[folder]
+        merged = _bounded(dst.folder_ev + tf.folder_ev)
+        if merged != dst.folder_ev:
+            added = added or bool(set(merged) - set(dst.folder_ev))
+            dst.folder_ev = merged
+        for name, evs in tf.file_ev.items():
+            old = dst.file_ev.get(name, [])
+            merged = _bounded(old + evs)
+            if name not in dst.file_ev or merged != old:
+                added = added or bool(set(merged) - set(old))
+                dst.file_ev[name] = merged
+    return added
+
+
+# ---- deferral ----
+
+# A session counts as live while its transcript was modified within this many seconds.
+DEFER_LIVE_SECONDS = 600.0
+
+
+def _deferral_candidates(project_dir: Path, own_transcript: Path) -> list[Path]:
+    """Other sessions' transcripts in a project folder, and their subagents' (decision H).
+
+    Every ``*.jsonl`` directly in ``project_dir`` except ``own_transcript``, plus
+    ``<session>/subagents/agent-*.jsonl`` for every other session. This session's own
+    subagents are left out: their evidence is already in its touched set.
+    """
+    out: list[Path] = []
+    try:
+        out = sorted(p for p in project_dir.glob("*.jsonl") if p.name != own_transcript.name)
+        subs = sorted(project_dir.glob("*/subagents/agent-*.jsonl"))
+    except OSError:
+        return out
+    out += [p for p in subs if p.parent.parent.name != own_transcript.stem]
+    return out
+
+
+def writer_elsewhere(
+    folder: Path,
+    name: str,
+    mtime: float,
+    own_transcript: Path,
+    mf: MemoryFolders,
+    env: Mapping[str, str],
+    now: float,
+) -> bool:
+    """True if a live session other than this one holds file-level evidence for ``folder/name``.
+
+    Spec §3 "Deferral (F)". The folder named by ``CC_MEMORY_CHECK_MEMORY_DIR`` has no
+    project folder, so nothing there is deferred. Otherwise each candidate transcript
+    (``_deferral_candidates``) modified within ``DEFER_LIVE_SECONDS`` is read backwards,
+    stopping at the first record older than ``mtime − WRITE_LAG``: a write can land up to
+    ``WRITE_LAG`` after its record (review of PR 3, cycle 2). A transcript that can't be
+    read is skipped.
+    """
+    if mf.extra is not None and folder == mf.extra:
+        return False
+    want = Hit(str(folder), name)
+    for cand in _deferral_candidates(folder.parent, own_transcript):
+        try:
+            if not cand.is_file() or cand.stat().st_mtime < now - DEFER_LIVE_SECONDS:
+                continue
+        except OSError:
+            continue
+        for rec in iter_records_reversed(cand):
+            if record_ts(rec, now) < mtime - WRITE_LAG:
+                break
+            if want in record_hits(rec, mf, env):
+                return True
+    return False
+
+
+# ---- views ----
+
+
+@dataclass(frozen=True)
+class LedgerFile:
+    """One ledger file in the state folder: its path, its key, and the ledger (None if corrupt).
+
+    ``key`` is the folder the ledger records; for a corrupt file, the folder named
+    inside it when the JSON still says so, else the file's own path.
+    """
+
+    path: Path
+    key: str
+    ledger: Ledger | None
+
+
+def ledger_files(state_dir: Path) -> list[LedgerFile]:
+    """Every ledger file in ``state_dir``, in name order.
+
+    A file is corrupt (``ledger`` None) when it doesn't parse, or when its ``folder``
+    doesn't hash to its own file name (review S3: the caller must quarantine the file
+    it read, not the file its folder would name). Unreadable files are skipped this
+    time; a missing state folder has none.
+    """
+    out: list[LedgerFile] = []
+    try:
+        paths = sorted(state_dir.glob("ledger-*.json"))
+    except OSError:
+        return out
+    for p in paths:
+        try:
+            data = load_state(p)
+        except CorruptState:
+            out.append(LedgerFile(p, str(p), None))
+            continue
+        except OSError:
+            continue  # unreadable now (permissions, or deleted meanwhile): skip it this time
+        if data is None:
+            continue
+        try:
+            led = Ledger.from_json(data)
+        except CorruptState:
+            folder = data.get("folder")
+            out.append(LedgerFile(p, folder if isinstance(folder, str) else str(p), None))
+            continue
+        if ledger_path(state_dir, Path(led.folder)).name != p.name:
+            out.append(LedgerFile(p, led.folder, None))
+            continue
+        out.append(LedgerFile(p, led.folder, led))
+    return out
+
+
+def ledgered_folders(state_dir: Path) -> dict[str, Ledger | None]:
+    """Every ledger in ``state_dir``, keyed by ``LedgerFile.key``; a corrupt ledger maps to None."""
+    return {lf.key: lf.ledger for lf in ledger_files(state_dir)}
+
+
+def _shortcut(entry: FileEntry) -> VersionRec | None:
+    """The settled record a stat pass may trust without reading the file, if any.
+
+    The record with the latest mtime among ``judged``, ``exempt`` and ``baseline``. A
+    ``judged`` record whose bytes were read within ε of their mtime is not trusted: a
+    rewrite in the same timestamp tick could keep both mtime and size (fails toward
+    hashing; review of PR 1, N6).
+    """
+    recs: list[VersionRec] = [r for r in (entry.baseline, entry.exempt) if r is not None]
+    if entry.judged is not None and entry.judged.at - entry.judged.mtime >= EPSILON:
+        recs.append(entry.judged)
+    return max(recs, key=lambda r: r.mtime) if recs else None
+
+
+def build_views(roles: Mapping[str, FolderRole], ledgers: Mapping[str, Ledger | None]) -> list[FolderView]:
+    """One ``FolderView`` per folder in ``roles``, in that order.
+
+    ``touched`` and ``home`` folders hash every file (``ledger`` None means first
+    sight). ``stat`` folders reuse a settled record's hash while the file's mtime and
+    size still match it (§3 "Stat pass"), and are skipped when they have no ledger.
+    Raises OSError if a folder exists but can't be listed.
+    """
+    views: list[FolderView] = []
+    for folder, role in roles.items():
+        led = ledgers.get(folder)
+        if role == "stat":
+            if led is None:
+                continue
+            shortcuts = {n: s for n, e in led.files.items() if (s := _shortcut(e)) is not None}
+            files = list_folder(Path(folder), shortcuts)
+        else:
+            files = list_folder(Path(folder))
+        views.append(FolderView(folder, role, files, led))
+    return views
+
+
+# ---- check ----
+
+# Internal switch for the new engine while it is built (PRs 3–4); removed at cutover.
+ENGINE_ENV = "CC_MEMORY_CHECK_ENGINE"
+# A no-op check still saves its scan position once this much transcript is unscanned.
+OFFSET_ADVANCE_BYTES = 1_000_000
+# File-level evidence records kept per ledger entry (most recent).
+LEDGER_EVIDENCE_KEEP = 20
+# Wait for a lock while cleaning up after an error or SIGTERM: short, so cleanup ends
+# well inside the kill window.
+CLEANUP_LOCK_WAIT = 1.0
+# Step 1 reads evidence for at most this share of the hook timeout, then saves how far
+# it got and ends the check (``scan:partial``); the next Stop continues (review S2).
+SCAN_BUDGET_SHARE = 0.5
+
+
+@dataclass
+class CheckContext:
+    """Everything one engine check needs, built by ``main()``.
+
+    ``deadline`` is in ``rt.mono()`` time: by then every runner call has ended.
+    ``started_wall`` is ``rt.wall()`` at ``main()`` entry; claims expire at
+    ``holder.expires`` = ``started_wall`` + the hook timeout.
+    """
+
+    hook_input: dict
+    env: Mapping[str, str]
+    rt: Runtime
+    runner: Callable[[str, Path, float], str]
+    stdout: TextIO
+    stderr: TextIO
+    name: str
+    projects_root: Path
+    state_dir: Path
+    extra: Path | None
+    transcript: Path
+    session_id: str
+    agent_id: str | None
+    holder: Holder
+    deadline: float
+    started_wall: float
+    # In ``rt.mono()`` time: step 1 stops reading evidence after this (review S2).
+    # None: no limit.
+    scan_deadline: float | None = None
+
+
+@dataclass
+class CheckState:
+    """Per-check state: this check's live claims, by (folder, name), with what was claimed,
+    and how many versions it logged as left owed."""
+
+    claims: dict[tuple[str, str], Claim] = field(default_factory=dict)
+    items: dict[tuple[str, str], OwedItem] = field(default_factory=dict)
+    owed_left: int = 0
+
+
+def apply_stale(entry: FileEntry, key: str) -> None:
+    """Apply one ``Decision.stale_findings`` item, per the contract in ``Decision``'s docstring."""
+    gone = [f for f in entry.findings if f.key == key]
+    entry.findings = [f for f in entry.findings if f.key != key]
+    for f in gone:
+        if f.delivery in ("pending", "unresolved") and entry.judged is not None and entry.judged.hash == f.hash:
+            entry.judged = None
+
+
+def excerpt_text(ev: Ev | None, budget: int) -> str:
+    """The RECENT CONVERSATION for an excerpt: the end of ``ev.transcript``, up to ``budget`` characters.
+
+    Records are read backwards from the transcript's end until ``budget`` characters of
+    conversation are collected; ``""`` for no excerpt or an unreadable transcript.
+    """
+    if ev is None:
+        return ""
+    recs: list[dict] = []
+    used = 0
+    for rec in iter_records_reversed(Path(ev.transcript)):
+        recs.append(rec)
+        used += sum(len(line) for line in _record_lines(rec))
+        if used >= budget:
+            break
+    return conversation_text(list(reversed(recs)), budget)
+
+
+def _keep_filter(mf: MemoryFolders) -> Callable[[bytes], bool]:
+    """A byte-level line filter for ``scan_delta``: lines that can't hold a hit are not parsed.
+
+    A line can only hit through a string ``match_string`` would look at, or a ``cwd``
+    inside a folder (whose path holds the folder's name), so the needles are
+    ``_needles`` in plain and JSON-escaped form.
+    """
+    needles: set[bytes] = set()
+    for n in _needles(mf):
+        needles.add(n.encode("utf-8"))
+        needles.add(json.dumps(n)[1:-1].encode("ascii"))
+    tup = tuple(needles)
+    return lambda line: any(n in line for n in tup)
+
+
+def _log(ctx: CheckContext, outcome: str) -> None:
+    """One log line for this check."""
+    log(ctx.state_dir, ctx.rt.wall(), ctx.session_id, ctx.agent_id, outcome)
+
+
+def _quarantine_state(ctx: CheckContext, path: Path, parse: Callable[[dict], Any]) -> None:
+    """Move a corrupt state file aside under its lock, unless it was fixed or replaced meanwhile."""
+    with short_lock(lock_for(path), ctx.rt):
+        try:
+            data = load_state(path)
+            if data is not None:
+                parse(data)
+            return
+        except CorruptState:
+            quarantine(path, ctx.rt.wall())
+
+
+def _release(ctx: CheckContext, st: CheckState, keys: Iterable[tuple[str, str]], wait: float = SHORT_LOCK_WAIT) -> None:
+    """Release this check's claims on ``keys`` (by nonce), one ledger hold per folder."""
+    by_folder: dict[str, list[tuple[str, Claim]]] = {}
+    for key in list(keys):
+        c = st.claims.pop(key, None)
+        if c is not None:
+            by_folder.setdefault(key[0], []).append((key[1], c))
+    for folder, pairs in by_folder.items():
+
+        def fn(led: Ledger, pairs: list[tuple[str, Claim]] = pairs) -> None:
+            """Release each of this folder's claims, by nonce."""
+            for name, c in pairs:
+                e = led.files.get(name)
+                if e is not None:
+                    release_claim(e, c.nonce)
+
+        try:
+            update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=lambda: None, wait=wait)
+        except CorruptState:
+            # The claims went with the corrupt file (review N4).
+            _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
+            _log(ctx, f"ledger corrupt:{folder}")
+
+
+def _release_all_quietly(ctx: CheckContext, st: CheckState) -> None:
+    """Best-effort release of every claim this check holds (after an error or SIGTERM)."""
+    try:
+        _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
+    except Exception:
+        pass  # the claims die with this process or at their expiry
+
+
+def run_ledger_check(ctx: CheckContext) -> int:
+    """Run one engine check (spec §3 "A check", steps 1–4, one batch); always returns 0 here.
+
+    G3: no failure blocks the session. ``Terminated`` (SIGTERM) and every exception
+    release this check's claims, best effort, and log ``killed:SIGTERM`` or
+    ``error:<type>`` as the outcome.
+    """
+    st = CheckState()
+    try:
+        return _ledger_check(ctx, st)
+    except Terminated as exc:
+        _release_all_quietly(ctx, st)
+        _log(ctx, f"killed:{signal.Signals(exc.signum).name}")
+        return 0
+    except Exception as exc:  # never break the session (G3)
+        _release_all_quietly(ctx, st)
+        _log(ctx, f"error:{type(exc).__name__}")
+        return 0
+
+
+@dataclass
+class _Pass:
+    """The lock-free pass (step 1): what was scanned, found and decided.
+
+    A ``partial`` pass ran out of step 1's time: ``scan`` ends at the last record read,
+    and there are no views and an empty decision.
+    """
+
+    mf: MemoryFolders
+    scan: ScanResult
+    new_ev: dict[str, TouchedFolder]
+    touched: dict[str, TouchedFolder]
+    added: bool
+    first_ts: float | None
+    views: list[FolderView]
+    decision: Decision
+    corrupt: list[LedgerFile]  # corrupt ledgers seen (covered folders first)
+    partial: bool = False
+
+
+def _min_ts(*values: float | None) -> float | None:
+    """The smallest of the values that are not None, or None."""
+    known = [v for v in values if v is not None]
+    return min(known) if known else None
+
+
+def _cut_scan(path: Path, scan: ScanResult, n: int) -> ScanResult:
+    """``scan`` cut after its first ``n`` records (``n`` ≥ 1): the offset and anchor of
+    the line holding record ``n``, so the next scan starts right after it."""
+    offset = scan.ends[n - 1]
+    with open(path, "rb") as f:
+        anchor = _anchor_before(f, offset)
+    return dataclasses.replace(scan, records=scan.records[:n], ends=scan.ends[:n], offset=offset, anchor=anchor)
+
+
+def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: str | None) -> _Pass:
+    """Step 1: scan from ``offset``, derive evidence and roles, build views, ``decide``. No lock taken.
+
+    Reading evidence stops at ``ctx.scan_deadline``: the pass is then ``partial`` and
+    decides nothing (the caller saves how far it got).
+    """
+    agent = ctx.agent_id or "main"
+    mf = memory_folders(ctx.projects_root, ctx.extra, ctx.transcript.parent / "memory")
+    wall = ctx.rt.wall()
+    scan = scan_delta(ctx.transcript, offset, anchor, _keep_filter(mf))
+    deadline = ctx.scan_deadline
+
+    def out_of_time() -> bool:
+        """True once step 1's share of the hook timeout is used up."""
+        return deadline is not None and ctx.rt.mono() >= deadline
+
+    new_ev, n = evidence_until(scan.records, str(ctx.transcript), agent, mf, ctx.env, wall, out_of_time)
+    partial = n < len(scan.records)
+    if partial:
+        scan = _cut_scan(ctx.transcript, scan, n)
+    touched = {f: TouchedFolder.from_json(t.to_json()) for f, t in sess.touched.items()}
+    added = merge_touched(touched, new_ev)
+    # The session's first record: from a scan that started at byte 0, or failing that the
+    # earliest record seen so far (a scan that never started at 0 can't know better).
+    first_ts = _min_ts(sess.first_ts, scan.first_ts)
+    if first_ts is None:
+        first_ts = _min_ts(*(_parse_ts(r) for r in scan.records))
+    if partial:
+        return _Pass(mf, scan, new_ev, touched, added, first_ts, [], Decision(), [], partial=True)
+    covered = [str(f) for f in (mf.home, mf.extra) if f is not None] + list(touched)
+    ledgers: dict[str, Ledger | None] = {}
+    corrupt: list[LedgerFile] = []
+    for f in dict.fromkeys(covered):
+        p = ledger_path(ctx.state_dir, Path(f))
+        try:
+            data = load_state(p)
+            ledgers[f] = None if data is None else Ledger.from_json(data)
+        except CorruptState:
+            corrupt.append(LedgerFile(p, f, None))
+    stat: list[str] = []
+    for lf in ledger_files(ctx.state_dir):
+        if any(lf.path == c.path for c in corrupt):
+            continue
+        if lf.ledger is None:
+            corrupt.append(lf)
+        elif lf.key not in ledgers:
+            ledgers[lf.key] = lf.ledger
+            stat.append(lf.key)
+    roles = folder_roles(mf.home, mf.extra, touched.keys(), stat)
+    views = build_views(roles, ledgers)
+    deferral_cache: dict[tuple[str, str, float], bool] = {}
+
+    def elsewhere(folder: str, name: str, mtime: float) -> bool:
+        """``writer_elsewhere`` for this pass, each (folder, name, mtime) asked once."""
+        key = (folder, name, mtime)
+        if key not in deferral_cache:
+            deferral_cache[key] = writer_elsewhere(Path(folder), name, mtime, ctx.transcript, mf, ctx.env, wall)
+        return deferral_cache[key]
+
+    decision = decide(DecideInput(
+        session=ctx.session_id, agent=agent, now=wall, folders=views, touched=touched, first_ts=first_ts,
+        wakes=sess.wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
+    ))
+    return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt)
+
+
+def _read_session(ctx: CheckContext) -> SessionRec | None:
+    """This (session, agent)'s record, lock-free; a fresh one if missing; None if corrupt."""
+    try:
+        data = load_state(session_path(ctx.state_dir, ctx.session_id, ctx.agent_id))
+        if data is None:
+            return SessionRec(ctx.session_id, ctx.agent_id or "main")
+        return SessionRec.from_json(data)
+    except CorruptState:
+        return None
+
+
+def _ledger_named(path: Path, data: dict) -> Ledger:
+    """Parse a ledger read from ``path``; CorruptState if it doesn't parse or its folder
+    doesn't hash to ``path``'s name (review S3)."""
+    led = Ledger.from_json(data)
+    if ledger_path(path.parent, Path(led.folder)).name != path.name:
+        raise CorruptState(f"{path.name} records {led.folder}, whose ledger has another name")
+    return led
+
+
+def _quarantine_ledger(ctx: CheckContext, path: Path) -> None:
+    """Move a corrupt ledger file aside (``_quarantine_state``)."""
+    _quarantine_state(ctx, path, lambda data: _ledger_named(path, data))
+
+
+def _log_owed(ctx: CheckContext, st: CheckState, h: str) -> None:
+    """Log one version left owed by this check, and count it for the outcome (review N2)."""
+    st.owed_left += 1
+    _log(ctx, f"owed:{hash8(h)}")
+
+
+def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
+    """Steps 1–4 of one check; see ``run_ledger_check``."""
+    # ---- step 1: the lock-free pass ----
+    sess = _read_session(ctx)
+    if sess is None:
+        # Moving the record aside also resets its ``wakes`` count; PR 4's wake cap must
+        # allow for that (review of PR 3).
+        spath = session_path(ctx.state_dir, ctx.session_id, ctx.agent_id)
+        _quarantine_state(ctx, spath, SessionRec.from_json)
+        _log(ctx, "session corrupt")
+        return 0
+    p = _lock_free_pass(ctx, sess, sess.offset, sess.anchor)
+    if p.corrupt:
+        # Move each aside and carry on: the folder is at first sight now (review N4).
+        for lf in p.corrupt:
+            _quarantine_ledger(ctx, lf.path)
+            _log(ctx, f"ledger corrupt:{lf.key}")
+        p = _lock_free_pass(ctx, sess, sess.offset, sess.anchor)
+        if p.corrupt:
+            return 0  # replaced by another corrupt file meanwhile: the next Stop retries
+    rescanning = sess.rescanning and p.partial
+    if not p.partial and not sess.rescanning and sess.offset > 0 and not p.scan.rescanned:
+        # A covered folder at first sight that earlier scans may not have known (only the
+        # home folder and <root>/*/memory are known to every scan, existing or not: the
+        # extra folder, or a folder reached through a symlink, may be new): its evidence
+        # must come from the whole transcript.
+        if any(v.ledger is None and v.role != "stat" and v.files and v.folder != str(p.mf.home)
+               and not p.mf.under_root(v.folder) for v in p.views):
+            p = _lock_free_pass(ctx, sess, 0, None)
+            rescanning = p.partial
+    if p.partial:
+        # Out of step 1's time: keep what was read, and let the next Stop continue (S2).
+        _save_position(ctx, p, force=True, rescanning=rescanning)
+        _log(ctx, "scan:partial")
+        return 0
+    d = p.decision
+    if d.is_noop and not d.claimed_elsewhere and not p.added:
+        if sess.rescanning or p.scan.unscanned_bytes > OFFSET_ADVANCE_BYTES:
+            _save_position(ctx, p)  # a finished rescan clears its flag
+        return 0
+    _log(ctx, "start")
+    _checkpoint("scanned")
+
+    # ---- step 2: record, in separate lock holds (ledgers, then the session) ----
+    lines: list[str] = []
+    poll: list[OwedItem] = list(d.claimed_elsewhere)
+    views = {v.folder: v for v in p.views}
+    for folder in _folders_with_work(p):
+        try:
+            lines += _record_folder(ctx, st, p, views[folder], poll)
+        except CorruptState:
+            # Corrupted since step 1: move it aside; the other folders go on (review N4).
+            _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
+            lines.append(f"ledger corrupt:{folder}")
+    _checkpoint("ledger_recorded")
+    _save_position(ctx, p)
+    _checkpoint("session_recorded")
+    for line in lines:
+        _log(ctx, line)
+
+    # ---- steps 3 and 4: audit one batch, commit ----
+    stored = 0
+    if st.claims:
+        if ctx.deadline - ctx.rt.mono() < HAIKU_FLOOR:
+            leftovers = list(st.items.values())
+            _release(ctx, st, list(st.claims))
+            for item in leftovers + poll:
+                _log_owed(ctx, st, item.hash)
+            _log(ctx, "no time")
+            return 0
+        result = _audit_one_batch(ctx, st)
+        if isinstance(result, str):
+            return 0  # already logged its outcome
+        stored = result
+    leftovers = [st.items[k] for k in st.claims]
+    _release(ctx, st, list(st.claims))
+    for item in leftovers + poll:
+        _log_owed(ctx, st, item.hash)
+    if stored:
+        _log(ctx, f"stored:{stored}")
+    else:
+        _log(ctx, f"left:{st.owed_left}" if st.owed_left else "clean")
+    return 0
+
+
+def _folders_with_work(p: _Pass) -> list[str]:
+    """Folders step 2 must hold the ledger lock for, in view order."""
+    d = p.decision
+    busy: set[str] = set()
+    for item in d.owed + d.deferred_new:
+        busy.add(item.folder)
+    for f, *_ in d.unclaimed + d.gone + d.unreadable + d.baseline_new + d.stale_findings:
+        busy.add(f)
+    for v in p.views:
+        tf = p.new_ev.get(v.folder)
+        if v.role != "stat" and tf is not None and any(n in v.files for n in tf.file_ev):
+            busy.add(v.folder)
+    return [v.folder for v in p.views if v.folder in busy]
+
+
+def _drop_gone(led: Ledger, folder: str, name: str, out: list[str]) -> None:
+    """Drop a deleted file's entry and queue its ``gone:`` log line."""
+    old = led.files.pop(name)
+    rec = old.judged or old.exempt or old.baseline
+    out.append(f"gone:{folder}/{name} {hash8(rec.hash) if rec else '-'}")
+
+
+def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView, poll: list[OwedItem]) -> list[str]:
+    """Step 2's ledger hold for one folder: baselines, evidence, logs-once markers, stale and gone
+    entries, and claims on the owed files (re-hashed under the lock by ``claim_fresh``).
+
+    Returns the log lines to write once the lock is released. Claims go to ``st``;
+    files under another live claim go to ``poll``. Raises CorruptState if the ledger
+    became corrupt since step 1.
+    """
+    d = p.decision
+    folder = view.folder
+    tf = p.touched.get(folder)
+
+    def settled(entry: FileEntry, disk: DiskFile) -> bool:
+        """The binding-rule test ``claim_fresh`` re-runs under the lock."""
+        return settled_for(entry, disk, tf, p.first_ts)
+
+    def fn(led: Ledger) -> list[str]:
+        """Apply this folder's share of the decision to its ledger; return the log lines."""
+        out: list[str] = []
+        now = ctx.rt.wall()
+        for f, name, rec in d.baseline_new:
+            if f == folder and name not in led.files:
+                led.files[name] = FileEntry(baseline=rec)
+        new = p.new_ev.get(folder)
+        if new is not None and view.role != "stat":
+            for name, evs in new.file_ev.items():
+                if name in view.files:
+                    e = led.files.setdefault(name, FileEntry())
+                    e.evidence = (e.evidence + [x for x in evs if x not in e.evidence])[-LEDGER_EVIDENCE_KEEP:]
+        for f, name, key in d.stale_findings:
+            if f == folder and name in led.files:
+                apply_stale(led.files[name], key)
+        for f, name in d.gone:
+            if f == folder and name in led.files:
+                _drop_gone(led, folder, name, out)
+        unclaimed = [(name, h) for f, name, h in d.unclaimed if f == folder]
+        for name, h in unclaimed:
+            led.files.setdefault(name, FileEntry()).unclaimed_logged = h
+        if unclaimed:
+            out.append(f"unclaimed:{folder}:{len(unclaimed)} " + ",".join(hash8(h) for _, h in unclaimed))
+        for item in d.deferred_new:
+            if item.folder == folder:
+                led.files.setdefault(item.name, FileEntry()).deferred_logged = item.hash
+                out.append(f"deferred:{hash8(item.hash)}")
+        for f, name in d.unreadable:
+            if f == folder:
+                led.files.setdefault(name, FileEntry()).fails += 1
+                out.append(f"unreadable:{folder}/{name}")
+        for item in d.owed:
+            if item.folder != folder:
+                continue
+            o = claim_fresh(led, Path(folder), item.name, ctx.holder, now, ctx.rt.pid_exists, settled)
+            if o.status == "claimed" and o.claim is not None and o.disk.hash is not None:
+                key = (folder, item.name)
+                st.claims[key] = o.claim
+                st.items[key] = OwedItem(folder, item.name, o.disk.hash, o.disk.mtime, o.disk.size, item.excerpt)
+            elif o.status == "claimed_elsewhere" and o.disk.hash is not None:
+                poll.append(OwedItem(folder, item.name, o.disk.hash, o.disk.mtime, o.disk.size, item.excerpt))
+            elif o.status == "unreadable":
+                led.files.setdefault(item.name, FileEntry()).fails += 1
+                out.append(f"unreadable:{folder}/{item.name}")
+            elif o.status == "gone" and item.name in led.files:
+                _drop_gone(led, folder, item.name, out)
+        return out
+
+    return update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt)
+
+
+def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning: bool = False) -> None:
+    """Step 2's session hold: merge the new evidence, store the offset, anchor and first record time.
+
+    The offset only moves forward, unless the scan restarted at 0 (``rescanned``) or
+    ``force`` (a partial scan: its evidence up to there is merged, so the next Stop
+    continues from it). ``rescanning`` is stored as ``SessionRec.rescanning``.
+    """
+
+    def fn(rec: SessionRec) -> None:
+        """Merge and move the position in the locked record."""
+        merge_touched(rec.touched, p.new_ev)
+        if force or p.scan.rescanned or p.scan.offset >= rec.offset:
+            rec.offset, rec.anchor = p.scan.offset, p.scan.anchor
+        rec.first_ts = _min_ts(rec.first_ts, p.first_ts)
+        rec.rescanning = rescanning
+
+    update_session(ctx.state_dir, ctx.session_id, ctx.agent_id, fn, ctx.rt)
+
+
+def _read_bytes(path: Path) -> tuple[DiskFile, bytes]:
+    """Read a file once: its bytes, with mtime and size from ``fstat`` on the same descriptor."""
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        data = f.read()
+    return DiskFile(path.name, hashlib.sha256(data).hexdigest(), st.st_mtime, st.st_size), data
+
+
+def _match_findings(findings: list[dict], paths: list[Path]) -> dict[Path, list[dict]]:
+    """Assign each Haiku finding to a file of the batch.
+
+    By the exact path shown; else by file name; else, in a one-file batch, to that
+    file; else to the batch's first file, so no finding is dropped (its ``file`` field
+    still says what Haiku named).
+    """
+    out: dict[Path, list[dict]] = {p: [] for p in paths}
+    by_name: dict[str, list[Path]] = {}
+    for p in paths:
+        by_name.setdefault(p.name, []).append(p)
+    for f in findings:
+        shown = f.get("file", "")
+        target = next((p for p in paths if str(p) == shown), None)
+        if target is None and len(by_name.get(Path(shown).name, [])) == 1:
+            target = by_name[Path(shown).name][0]
+        out[target if target is not None else paths[0]].append(f)
+    return out
+
+
+def _audit_one_batch(ctx: CheckContext, st: CheckState) -> int | str:
+    """Steps 3 and 4b for one batch (Task 4.1 replaces this with the batch loop).
+
+    The batch is the first excerpt group (one RECENT CONVERSATION per call), cut to the
+    size budgets; files left out stay claimed and are released by the caller. Returns
+    the number of findings stored, or a string when it has already logged the check's
+    outcome (runner error, unusable reply).
+    """
+    groups: dict[str | None, list[tuple[str, str]]] = {}
+    for key, item in st.items.items():
+        if key in st.claims:
+            groups.setdefault(item.excerpt.transcript if item.excerpt else None, []).append(key)
+    if not groups:
+        return 0
+    keys = next(iter(groups.values()))
+    used = 0
+    batch: list[tuple[tuple[str, str], DiskFile, str, bool]] = []  # key, version read, body, cut
+    read_at = ctx.rt.wall()
+    for key in keys:
+        if WRITTEN_BUDGET - used <= 0:
+            break
+        path = Path(key[0]) / key[1]
+        try:
+            disk, data = _read_bytes(path)
+        except OSError:
+            _log(ctx, f"unreadable:{key[0]}/{key[1]}")
+            _release(ctx, st, [key])
+            continue
+        if disk.hash != st.claims[key].hash:
+            # Changed since the claim (step 4c's re-claim is Task 4.1's): leave it owed.
+            _log_owed(ctx, st, disk.hash or "")
+            _release(ctx, st, [key])
+            continue
+        text = data.decode("utf-8", errors="replace")  # the same bytes that were hashed
+        cut = len(text) > WRITTEN_FILE_BUDGET
+        body = text[:WRITTEN_FILE_BUDGET]
+        if used + len(body) > WRITTEN_BUDGET:
+            continue  # does not fit this call: never cut to fit, it stays owed (no file hidden)
+        used += len(body)
+        if cut:
+            body += f"\n[truncated: only the first {WRITTEN_FILE_BUDGET} characters of this file are shown]"
+        batch.append((key, disk, body, cut))
+    if not batch:
+        return 0
+    paths = [Path(k[0]) / k[1] for k, *_ in batch]
+    written = {path: body for path, (_, _, body, _) in zip(paths, batch)}
+    siblings: dict[Path, str] = {}
+    listing: list[str] = []
+    for folder in dict.fromkeys(path.parent for path in paths):
+        remaining = SIBLINGS_BUDGET - sum(len(v) for v in siblings.values())
+        siblings.update(read_siblings(folder, set(paths), remaining))
+        listing.extend(str(f) for f in sorted(folder.glob("*.md")))
+    excerpt = st.items[batch[0][0]].excerpt
+    conversation = excerpt_text(excerpt, CONVERSATION_BUDGET)
+    # No excerpt means no conversation was shown, whatever the evidence said: an
+    # unreadable or empty transcript gives a verdict that must not bind (review N7).
+    no_excerpt = not conversation.strip()
+    prompt = build_prompt(written, siblings, listing, conversation, [], ctx.name)
+    timeout = min(CHILD_TIMEOUT, ctx.deadline - ctx.rt.mono())
+    _checkpoint("before_runner")
+    try:
+        reply = ctx.runner(prompt, ctx.state_dir, timeout)
+    except Exception as exc:
+        _release(ctx, st, list(st.claims), wait=CLEANUP_LOCK_WAIT)
+        _log(ctx, f"error:{type(exc).__name__}")
+        return "error"
+    _checkpoint("after_runner")
+    haiku = parse_findings(reply)
+    if haiku is None:
+        # Never judged on an unusable reply (§3 step 4a; Task 4.2 adds the fails count).
+        _release(ctx, st, list(st.claims))
+        _log(ctx, "error:unparseable")
+        return "error"
+    assigned = _match_findings(haiku, paths)
+    stored = 0
+    by_folder: dict[str, list[tuple[tuple[str, str], DiskFile, bool, list[StoredFinding]]]] = {}
+    for path, (key, disk, _, cut) in zip(paths, batch):
+        raw = [("index", f) for f in index_findings([path])] + [("haiku", f) for f in assigned[path]]
+        sfs = [
+            StoredFinding(
+                key=secrets.token_hex(6), hash=disk.hash or "", source=src,  # type: ignore[arg-type]
+                body=f, delivery="pending", owner_session=ctx.session_id, owner_agent=ctx.agent_id or "main",
+                raised_at=read_at,
+            )
+            for src, f in raw
+        ]
+        by_folder.setdefault(key[0], []).append((key, disk, cut, sfs))
+    for folder, rows in by_folder.items():
+
+        def fn(led: Ledger, rows: list = rows) -> list[tuple[str, bool, int]]:
+            """Commit each verdict of this folder (by nonce); a lost claim is released, not committed."""
+            res = []
+            for key, disk, cut, sfs in rows:
+                c = st.claims[key]
+                e = led.files.get(key[1])
+                ok = e is not None and commit_judged(e, c.nonce, disk, read_at, no_excerpt, cut, sfs)
+                if not ok and e is not None:
+                    release_claim(e, c.nonce)
+                res.append((disk.hash or "", ok, len(sfs)))
+            return res
+
+        def lost(rows: list = rows) -> list[tuple[str, bool, int]]:
+            """Every verdict of this folder superseded (its ledger is gone)."""
+            return [(r[1].hash or "", False, 0) for r in rows]
+
+        try:
+            results = update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt, missing=lost)
+        except CorruptState:
+            _quarantine_ledger(ctx, ledger_path(ctx.state_dir, Path(folder)))
+            _log(ctx, f"ledger corrupt:{folder}")
+            results = lost()
+        for key, *_ in rows:
+            st.claims.pop(key, None)
+        for h, ok, n in results:
+            if ok:
+                stored += n
+            else:
+                _log(ctx, f"superseded:{hash8(h)}")
+    _checkpoint("committed")
+    return stored
+
+
 def main(
     stdin: TextIO,
     stdout: TextIO,
@@ -1931,6 +3347,7 @@ def main(
     now: float,
     runner: Callable[[str, Path, float], str] = run_haiku,
     stderr: TextIO | None = None,
+    rt: Runtime | None = None,
 ) -> int:
     """Run the hook; silent (exit 0) unless the check finds issues.
 
@@ -1938,8 +3355,14 @@ def main(
     ``asyncRewake`` hook turns into a wake-up for Claude (rendered as a bare "Stop hook
     feedback" line). A SubagentStop prints a synchronous JSON block and returns 0, so the
     findings reach the subagent itself rather than waking the parent.
+
+    With ``CC_MEMORY_CHECK_ENGINE=ledger`` (internal, until the cutover), a Stop runs the
+    ledger engine instead (``run_ledger_check``), on ``rt`` (default: the real clocks).
+    Every SubagentStop, and every Stop without the switch, takes the path above.
     """
     started = time.monotonic()
+    rt = rt if rt is not None else Runtime()
+    rt_started, rt_started_wall = rt.mono(), rt.wall()
     stderr = stderr if stderr is not None else sys.stderr
     if env.get(CHILD_ENV) == "1":
         return 0
@@ -1973,6 +3396,17 @@ def main(
             # e.g. a --no-session-persistence session: Stop fires, but no transcript is ever written.
             log(state_dir, now, session_id, agent_id, "transcript missing")
             return 0
+        if env.get(ENGINE_ENV) == "ledger" and hook_input.get("hook_event_name") == "Stop":
+            timeout = hook_timeout(env)
+            ctx = CheckContext(
+                hook_input=hook_input, env=env, rt=rt, runner=runner, stdout=stdout, stderr=stderr, name=name,
+                projects_root=projects_root, state_dir=state_dir, extra=memory_dir, transcript=transcript,
+                session_id=session_id, agent_id=agent_id,
+                holder=Holder(rt.pid, session_id, agent_id or "main", rt_started_wall + timeout),
+                deadline=rt_started + timeout - SAFETY_MARGIN, started_wall=rt_started_wall,
+                scan_deadline=rt_started + timeout * SCAN_BUDGET_SHARE,
+            )
+            return run_ledger_check(ctx)
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
         if not written:
             return 0
