@@ -359,6 +359,63 @@ def test_wake_given_back_across_a_reset_is_not_taken_from_the_new_round(ew, monk
     assert ew.session("s1").wakes == 1
 
 
+def test_prompt_typed_during_a_check_gives_that_round_five_wakes_not_six(ew):  # review S3, G5
+    # A check is in Haiku when the person types. Its wake-up comes after the prompt, so
+    # it is round 1 of the new round, and the Stops that follow allow four more.
+    past_start(ew)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    set_wakes(ew, 2)
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        while sched.step("A") != "runner":
+            pass
+        ew.prompt("s1")  # typed while A is in Haiku
+        sched.run_all()
+    ew.runner.hook = None
+    assert a.result.code == 2 and f"(round 1/{MAX_ROUNDS})" in a.result.err
+    codes = [deliver_once(ew).code for _ in range(MAX_ROUNDS)]
+    assert codes == [2] * (MAX_ROUNDS - 1) + [0]
+    assert ew.session("s1").wakes == MAX_ROUNDS and ew.log()[-1] == "cap:1 stored"
+
+
+def test_prompt_typed_during_a_check_is_applied_once(ew):  # review S3: the next Stop does not reset again
+    past_start(ew)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        while sched.step("A") != "runner":
+            pass
+        ew.prompt("s1")
+        sched.run_all()
+    ew.runner.hook = None
+    rec = ew.session("s1")
+    assert rec.wakes == 1 and rec.resets == 2  # the first "hello", then this prompt
+    deliver_once(ew)
+    assert ew.session("s1").wakes == 2 and ew.session("s1").resets == 2
+
+
+def test_rewritten_transcript_does_not_reset_wakes_by_itself(ew):  # review N1
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 0  # at the cap: stored
+    # The transcript is rewritten (its last line changes): the next scan restarts at 0.
+    t = ew.transcript("s1")
+    lines = t.read_text().splitlines(keepends=True)
+    lines[-1] = lines[-1].replace('{"timestamp"', '{ "timestamp"', 1)
+    t.write_text("".join(lines))
+    r = ew.stop("s1")
+    assert r.code == 0 and ew.session("s1").wakes == MAX_ROUNDS
+    assert ew.entry("a.md").findings[0].delivery == "unresolved"
+    ew.prompt("s1")  # a new prompt after the rewrite still resets
+    assert ew.stop("s1").code == 2 and ew.session("s1").wakes == 1
+
+
 def test_resolved_index_finding_dropped_before_redelivery(ew):  # case 11
     past_start(ew)
     set_wakes(ew, MAX_ROUNDS)

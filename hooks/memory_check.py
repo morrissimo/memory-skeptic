@@ -1365,6 +1365,11 @@ class SessionRec(_Json):
     # How many wake resets were applied (decision C). A wake taken before a reset is
     # given back only if none was applied since, so it never lowers the new round's count.
     resets: int = 0
+    # Where the last applied reset record ends (a transcript offset), or, after a
+    # rewritten transcript was rescanned, where that transcript ended. A reset record is
+    # new only if it ends past both this and ``offset`` (``_reset_is_new``); so the check
+    # that applies it first, in step 2 or in ``deliver`` (review S3), is the only one.
+    reset_at: int = 0
 
     @classmethod
     def from_json(cls, d: dict) -> Self:
@@ -1381,6 +1386,7 @@ class SessionRec(_Json):
             touched={_json_value(k, "str", "touched"): TouchedFolder.from_json(v) for k, v in touched.items()},
             rescanning=_field(d, "rescanning", "bool", False),
             resets=_field(d, "resets", "int", 0),
+            reset_at=_field(d, "reset_at", "int", 0),
         )
 
 
@@ -2883,6 +2889,10 @@ class CheckState:
     touched: dict[str, TouchedFolder] = field(default_factory=dict)
     first_ts: float | None = None
     outcome: str | None = None
+    # Where step 1's scan ended (offset and anchor): ``deliver`` looks for reset records
+    # written after it (``_late_reset``). None: not known, no look.
+    scan_end: int | None = None
+    scan_anchor: str | None = None
 
 
 @dataclass
@@ -2960,11 +2970,15 @@ def _keep_filter(mf: MemoryFolders) -> Callable[[bytes], bool]:
 
     def keep(line: bytes) -> bool:
         """A possible hit, or a possible prompt."""
-        if any(n in line for n in tup):
-            return True
-        return (b'"type":"user"' in line or b'"type": "user"' in line) and b'"tool_result"' not in line
+        return any(n in line for n in tup) or _maybe_prompt(line)
 
     return keep
+
+
+def _maybe_prompt(line: bytes) -> bool:
+    """A byte-level test for a transcript line that may be a wake reset: a ``user`` record
+    that holds no tool result."""
+    return (b'"type":"user"' in line or b'"type": "user"' in line) and b'"tool_result"' not in line
 
 
 def _log(ctx: CheckContext, outcome: str) -> None:
@@ -3058,6 +3072,40 @@ def _reset_end(scan: ScanResult) -> int | None:
     return ends[-1] if ends else None
 
 
+def _reset_is_new(rec: SessionRec, end: int | None) -> bool:
+    """True if a wake-reset record ending at ``end`` has not been applied yet.
+
+    Every reset record up to ``rec.offset`` was scanned by some step 2, which applied it
+    or deliberately did not (a rescan); ``rec.reset_at`` covers one applied past that by
+    ``deliver``, and the last one applied when a partial rescan moved ``offset`` back.
+    """
+    return end is not None and end > max(rec.offset, rec.reset_at)
+
+
+def _apply_reset(rec: SessionRec, end: int) -> None:
+    """Start a new round of wake-ups at the reset record ending at ``end`` (decision C)."""
+    rec.wakes = 0
+    rec.resets += 1
+    rec.reset_at = end
+
+
+def _late_reset(ctx: CheckContext) -> int | None:
+    """Lock-free: where the last wake-reset record written since this check's scan ends, or None.
+
+    ``deliver`` applies it before taking a wake (review S3): a prompt typed while this
+    check was in Haiku starts a new round, and this check's wake-up, coming after it,
+    is that round's first. None if the transcript was rewritten meanwhile or can't be read.
+    """
+    st = ctx.state
+    if st.scan_end is None:
+        return None
+    try:
+        scan = scan_delta(ctx.transcript, st.scan_end, st.scan_anchor, _maybe_prompt)
+    except OSError:
+        return None
+    return None if scan.rescanned else _reset_end(scan)
+
+
 def _min_ts(*values: float | None) -> float | None:
     """The smallest of the values that are not None, or None."""
     known = [v for v in values if v is not None]
@@ -3134,8 +3182,9 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
             deferral_cache[key] = writer_elsewhere(Path(folder), name, mtime, ctx.transcript, mf, ctx.env, wall)
         return deferral_cache[key]
 
-    # The effective wake count: 0 when the delta holds a reset (decision C); step 2 stores it.
-    wakes = 0 if reset_end is not None else sess.wakes
+    # The effective wake count: 0 when the delta holds a new reset (decision C); step 2
+    # stores it. A rescan of a rewritten transcript never resets by itself (review N1).
+    wakes = 0 if not scan.rescanned and _reset_is_new(sess, reset_end) else sess.wakes
     decision = decide(DecideInput(
         session=ctx.session_id, agent=agent, now=wall, folders=views, touched=touched, first_ts=first_ts,
         wakes=wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
@@ -3211,8 +3260,10 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
         return 0
     d = p.decision
     if d.is_noop and not d.claimed_elsewhere and not p.added:
-        if sess.rescanning or p.scan.unscanned_bytes > OFFSET_ADVANCE_BYTES:
-            _save_position(ctx, p)  # a finished rescan clears its flag
+        # A finished rescan clears its flag. A rescan of a rewritten transcript is saved
+        # too, or every later Stop would rescan it (and could never see a new prompt).
+        if sess.rescanning or p.scan.rescanned or p.scan.unscanned_bytes > OFFSET_ADVANCE_BYTES:
+            _save_position(ctx, p)
         return 0
     _log(ctx, "start")
     _checkpoint("scanned")
@@ -3236,6 +3287,7 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
 
     # ---- steps 3–5: audit in batches, re-claim changed files, poll others' claims ----
     st.touched, st.first_ts = p.touched, p.first_ts
+    st.scan_end, st.scan_anchor = p.scan.offset, p.scan.anchor
     audit = audit_batches(ctx, st.claims, [st.items[k] for k in st.claims], poll=poll)
 
     # ---- steps 6–7: deliver (or store at the cap) ----
@@ -3352,16 +3404,21 @@ def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning:
     ``force`` (a partial scan: its evidence up to there is merged, so the next Stop
     continues from it). ``rescanning`` is stored as ``SessionRec.rescanning``.
 
-    A wake reset in the scan sets ``wakes = 0`` (decision C), but only if the stored
-    offset has not already passed it: a Stop that overlapped this one and recorded its
-    position first has applied the same reset, and may have taken a wake since.
+    A wake reset in the scan sets ``wakes = 0`` (decision C), but only if it is new
+    (``_reset_is_new``): a Stop that overlapped this one and recorded its position
+    first, or a ``deliver`` that found the prompt after its own scan (review S3), has
+    applied the same reset, and may have taken a wake since. A rescan of a rewritten
+    transcript resets nothing by itself (review N1): its records may all be old, so
+    everything in it up to where it ended counts as seen.
     """
 
     def fn(rec: SessionRec) -> None:
         """Merge and move the position in the locked record."""
-        if p.reset_end is not None and (p.scan.rescanned or rec.offset < p.reset_end):
-            rec.wakes = 0
-            rec.resets += 1
+        if p.scan.rescanned:
+            # New offsets: nothing in the rewritten transcript, up to its end now, is new.
+            rec.reset_at = p.scan.start + p.scan.unscanned_bytes
+        elif p.reset_end is not None and _reset_is_new(rec, p.reset_end):
+            _apply_reset(rec, p.reset_end)
         merge_touched(rec.touched, p.new_ev)
         if force or p.scan.rescanned or p.scan.offset >= rec.offset:
             rec.offset, rec.anchor = p.scan.offset, p.scan.anchor
@@ -4100,9 +4157,13 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
         return 0
     shown = rows[:MAX_FINDINGS]
     omitted = len(rows) - len(shown)
+    late = _late_reset(ctx)
 
     def take(rec: SessionRec) -> int | None:
-        """Take a wake-up; None at the cap."""
+        """Take a wake-up; None at the cap. A reset written since step 1's scan is applied
+        first (review S3): this wake-up comes after it, so it counts in the new round."""
+        if late is not None and _reset_is_new(rec, late):
+            _apply_reset(rec, late)
         if rec.wakes >= MAX_ROUNDS:
             return None
         rec.wakes += 1

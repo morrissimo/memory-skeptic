@@ -120,6 +120,60 @@ def test_oracle_g5_catches_resets_nobody_asked_for(tmp_path, monkeypatch):
     assert _caught(tmp_path, "G5 ", range(10))
 
 
+class AlwaysFindsDriver(HookDriver):
+    """``HookDriver`` whose scripted runner reports one finding on every file it is shown."""
+
+    def runner(self, prompt: str, cwd: Path, timeout: float) -> str:
+        """Park like the base runner, then report every file."""
+        import json
+
+        import memory_check
+        self.calls += 1
+        memory_check._checkpoint("runner")
+        section = prompt.split("=== WRITTEN MEMORY ===", 1)[-1].split("=== ALL FILES", 1)[0]
+        paths = [ln[4:-4] for ln in section.splitlines() if ln.startswith("--- ") and ln.endswith(" ---")]
+        return json.dumps({"issues": [{"file": p, "category": "overclaim", "problem": "scripted"} for p in paths]})
+
+
+def run_prompt_mid_check(root: Path) -> World:
+    """s0 writes a.md and Stops; while that check is in Haiku, the person types; then s0
+    writes and Stops six more times, each check run to the end. Returns the world."""
+    d = AlwaysFindsDriver(root)
+    world = World.create(root / "w", d)
+    d.begin(world, 0)
+    s, folder = "s0", world.home("s0")
+
+    def write_and_stop() -> str:
+        world.now += 2.0
+        world.tool_write_record(s, Path(folder) / "a.md")
+        world.write(folder, "a.md", s, "main", "tool")
+        do_stop(world, s)
+        return f"{s}#{d.n}"
+
+    try:
+        name = write_and_stop()
+        while d.sched.workers[name].at != "runner":
+            d.sched.step(name)
+        world.now += 1.0
+        world.append_record(s, {"type": "user", "message": {"content": "next please"}, "origin": {"kind": "human"}})
+        world.resets[s] += 1
+        d.sched.run_all()
+        for _ in range(6):
+            write_and_stop()
+            d.sched.run_all()
+    finally:
+        d.end(world)
+    return world
+
+
+def test_g5_oracle_counts_wake_ups_per_prompt_typed_mid_check(tmp_path):  # review S3
+    world = run_prompt_mid_check(tmp_path)
+    after = [w for w in world.wakeups_by_prompt if w == ("s0", world.resets["s0"])]
+    # The in-flight check's wake-up comes after the prompt: round 1 of five, not a sixth.
+    assert len(after) == 5
+    assert check_invariants(world, world.state_dir, world.log_lines, world.delivered, enabled=("G5",)) == []
+
+
 def test_oracle_g10_catches_a_check_with_no_outcome(tmp_path, monkeypatch):
     import memory_check
     real = memory_check._log

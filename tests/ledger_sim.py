@@ -163,6 +163,9 @@ class World:
     retest_dropped: list[str] = field(default_factory=list)
     # One (session, SessionRec.resets when the wake was taken) per wake-up delivered.
     wakeups: list[tuple[str, int]] = field(default_factory=list)
+    # One (session, reset prompts in its transcript when the wake was taken) per wake-up
+    # delivered: G5 by the world's own count, not the hook's (review S3).
+    wakeups_by_prompt: list[tuple[str, int]] = field(default_factory=list)
     # session -> SIGKILLs of its checks; (session, fake-mono seconds) per check that returned.
     sigkills: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     durations: list[tuple[str, float]] = field(default_factory=list)
@@ -485,7 +488,10 @@ def _prompt_event(kind: str) -> Callable[[World, random.Random], None]:
 
     def run(world: World, rng: random.Random) -> None:
         session = rng.choice(world.session_ids)
-        world.append_record(session, {"type": "user", "message": {"content": "next please"}, "origin": {"kind": kind}})
+        rec: dict = {"type": "user", "message": {"content": "next please"}, "origin": {"kind": kind}}
+        if kind != "human":
+            rec["isMeta"] = True  # as Claude Code writes coordinator and peer records
+        world.append_record(session, rec)
         world.resets[session] += 1
         world.events.append(f"prompt_{kind} {session}")
 
@@ -855,11 +861,19 @@ def inv_g5(o: Observed) -> list[str]:
     Each wake-up is counted in the round it was taken from (``SessionRec.resets`` at the
     time); rounds advance only on reset prompts actually in the transcript, so the
     stored ``resets`` may never exceed the prompts the world appended.
+
+    Independently of the hook's own count, each wake-up is also counted against the
+    world's: the reset prompts in the transcript when it was taken. At most
+    ``MAX_ROUNDS`` wake-ups may follow any one prompt (review S3: a prompt typed while a
+    check is in Haiku must not give that round a sixth).
     """
     out = []
     for (session, rnd), n in sorted(Counter(o.world.wakeups).items()):
         if n > memory_check.MAX_ROUNDS:
             out.append(f"G5 {session} woken {n} times in round {rnd}")
+    for (session, prompts), n in sorted(Counter(o.world.wakeups_by_prompt).items()):
+        if n > memory_check.MAX_ROUNDS:
+            out.append(f"G5 {session} woken {n} times after reset prompt {prompts}")
     for session in o.world.session_ids:
         data = load_state(memory_check.session_path(o.world.state_dir, session, None))
         resets = memory_check.SessionRec.from_json(data).resets if data is not None else 0
@@ -1070,11 +1084,15 @@ class HookDriver:
         w = self._worker()
         if w is not None:
             self.states[w.name] = ctx.state
+        # deliver has no checkpoint before it takes the wake, so no event (no prompt) can
+        # land in between: this is the prompt count when the wake is taken.
+        prompts = self.world.resets[ctx.session_id] if self.world is not None else 0
         code = self._real["deliver"](ctx, candidates)
         st = ctx.state
         if st.reason_written and self.world is not None:
             self.world.delivered += [key for _, _, key in st.issued]
             self.world.wakeups.append((ctx.session_id, st.wake_resets))
+            self.world.wakeups_by_prompt.append((ctx.session_id, prompts))
         return code
 
     def _retest(self, f: StoredFinding, path: Path) -> bool:
