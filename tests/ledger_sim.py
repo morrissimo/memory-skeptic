@@ -181,6 +181,8 @@ class World:
     sub_evidence: dict[tuple[str, str], dict[str, TouchedFolder]] = field(default_factory=lambda: defaultdict(dict))
     # (session, agent) -> (time, CC_MEMORY_CHECK_SUBAGENTS on) of each SubagentStop.
     sub_stops: dict[tuple[str, str], list[tuple[float, bool]]] = field(default_factory=lambda: defaultdict(list))
+    # Pids of SIGKILLed checks: their claims are dead, as the hook's ``claim_live`` sees them.
+    dead_pids: set[int] = field(default_factory=set)
     # (session, agent) -> bare names from ``cd`` commands, with their record times, not yet
     # in the home folder when written (``note_bare_name``).
     bare_names: dict[tuple[str, str], list[tuple[str, float]]] = field(default_factory=lambda: defaultdict(list))
@@ -1032,11 +1034,15 @@ def inv_i1(o: Observed) -> list[str]:
 
 
 def inv_claims(o: Observed) -> list[str]:
-    """Claims: at quiescence no live claim is left (every holder has finished)."""
+    """Claims: at quiescence no live claim is left (every holder has finished). Live by the
+    hook's own rule (``claim_live``): before expiry + ε and the holder's pid not dead. A
+    SIGKILLed holder's claim can stay in the ledger when nothing re-claims the version
+    (a later stop settled it, e.g. ``exempt``); it is dead, so it blocks nobody."""
     out = []
+    alive = lambda pid: pid not in o.world.dead_pids  # noqa: E731
     for folder, ledger in sorted(o.ledgers.items()):
         for name, e in sorted((ledger.files if ledger else {}).items()):
-            if e.claim is not None and o.world.now < e.claim.expires + EPSILON:
+            if e.claim is not None and memory_check.claim_live(e.claim, o.world.now, alive):
                 out.append(f"claims {o.world.short(folder)}/{name} still claimed by pid {e.claim.pid}")
     return out
 
@@ -1382,6 +1388,7 @@ class HookDriver:
                 world.events.append(f"sigterm {name} at {at} -> {self.sched.step(name)}")
                 return
             self.sched.kill(name)
+            world.dead_pids.add(self.sched.workers[name].rt.pid)
             world.sigkills[name.split("#")[0]] += 1
             st = self.states.get(name)
             # Hole 2: the findings are ``issued`` but never shown. That is a kill before the
