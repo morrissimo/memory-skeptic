@@ -3292,7 +3292,9 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
             if f == folder and name in led.files:
                 apply_stale(led.files[name], key)
         for f, name in d.gone:
-            if f == folder and name in led.files:
+            # Step 1 saw it missing; it may be back by now (moved away and back), and
+            # dropping a live entry would lose its verdict and pending findings (verifier N1).
+            if f == folder and name in led.files and not os.path.lexists(os.path.join(folder, name)):
                 _drop_gone(led, folder, name, out)
         unclaimed = [(name, h) for f, name, h in d.unclaimed if f == folder]
         for name, h in unclaimed:
