@@ -251,23 +251,6 @@ def test_stop_killed_after_reason_written_reverts_and_next_stop_delivers(ew, mon
     assert ew.entry("a.md").findings[0].delivery == "issued" and ew.session("s1").wakes == 1
 
 
-def test_stop_killed_after_check_returned_reverts_in_main(ew, monkeypatch):  # review B1, main()'s handler
-    # SIGTERM after run_ledger_check returned 2 but before main() did: main() returns 0,
-    # so it too must undo the delivery.
-    ew.runner.issue("a.md")
-    ew.write_tool("s1", "a.md")
-    real = memory_check.run_ledger_check
-
-    def then_killed(ctx):
-        assert real(ctx) == 2
-        raise Terminated(signal.SIGTERM)
-
-    monkeypatch.setattr(memory_check, "run_ledger_check", then_killed)
-    assert ew.stop("s1").code == 0 and ew.log()[-1] == "killed:SIGTERM"
-    [f] = ew.entry("a.md").findings
-    assert f.delivery == "pending" and ew.session("s1").wakes == 0
-
-
 def test_subagent_reason_written_is_not_reverted(ew, monkeypatch):  # review B1: the subagent path
     # A subagent's delivery is stdout plus exit 0: once written, it was shown. Reverting
     # would show it again at the next stop.
@@ -460,18 +443,17 @@ def test_sigterm_after_issued_before_reason_reverts_and_returns_wake(hw):  # cas
     assert r2.returncode == 2 and "[overclaim] p" in r2.stderr
 
 
-def test_sigterm_after_reason_written_reverts_and_next_stop_delivers(hw):  # review B1, real process
+def test_sigterm_after_reason_written_still_exits_2(hw):  # verifier V1, real process
+    # Once the reason is on its way to stderr, SIGTERM is ignored: the check ends with
+    # exit 2 (the wake-up) instead of dying by the signal during interpreter teardown
+    # with its findings left issued and never shown.
     with hw.proc() as p:
         p.wait_at("reason_written")
         assert hw.entry().findings[0].delivery == "issued" and hw.wakes() == 1
         p.kill(signal.SIGTERM)
         r = p.result()
-    # The reason reached stderr, but with exit 0 Claude Code shows nothing.
-    assert r.returncode == 0 and "[overclaim] p" in r.stderr
-    assert hw.log()[-1] == "killed:SIGTERM"
-    [f] = hw.entry().findings
-    assert f.delivery == "pending" and f.id is None and hw.wakes() == 0
-    with hw.proc() as q:
-        r2 = q.result()
-    assert r2.returncode == 2 and "[overclaim] p" in r2.stderr
+    assert r.returncode == 2 and "[overclaim] p" in r.stderr
+    assert hw.log()[-1] == "issues:1"
     assert [f.delivery for f in hw.entry().findings] == ["issued"] and hw.wakes() == 1
+    with hw.proc() as q:
+        assert q.result().returncode == 0  # delivered once

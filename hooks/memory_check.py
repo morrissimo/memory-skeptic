@@ -4136,6 +4136,16 @@ def _cleanup(ctx: CheckContext) -> None:
             pass  # one wake-up fewer this round
 
 
+def _ignore_sigterm() -> None:
+    """Ignore SIGTERM from now on, if the hook's own handler is installed (the script entry
+    point). A no-op elsewhere, such as in-process tests or a thread that can't set it."""
+    try:
+        if signal.getsignal(signal.SIGTERM) is _on_terminate:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except (ValueError, OSError, AttributeError):
+        pass
+
+
 def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
     """Steps 6 and 7: show this check's deliverable findings to Claude, at most once each.
 
@@ -4227,6 +4237,11 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
         ctx.stdout.write(json.dumps({"decision": "block", "reason": text}) + "\n")
         code = 0
     else:
+        # From here the wake-up is committed: a SIGTERM that arrives later (even during
+        # interpreter teardown, after main() returned 2, when the handler is gone) would
+        # end the process by the signal and lose the findings as ``issued``, never shown
+        # (verifier V1). So ignore it; one that arrived before this line reverts (B1).
+        _ignore_sigterm()
         ctx.stderr.write(text + "\n")
         code = 2
     st.reason_written = True
@@ -4273,9 +4288,6 @@ def main(
     # The lock wait and the Haiku call must both end before Claude Code's timeout.
     deadline = started + hook_timeout(env) - SAFETY_MARGIN
     session_id, agent_id = "?", None
-    # The engine check, once built: a SIGTERM that lands after it returned must still undo
-    # its delivery, since this function then returns 0 (review B1).
-    ctx: CheckContext | None = None
     try:
         rotate_log(state_dir, log_max_bytes(env))
         # An extra memory folder, e.g. the same path as autoMemoryDirectory. Resolved so that
@@ -4338,13 +4350,9 @@ def main(
                 name,
             )
     except Terminated as exc:
-        if ctx is not None:
-            _cleanup(ctx)
         log(state_dir, now, session_id, agent_id, f"killed:{signal.Signals(exc.signum).name}")
         return 0
     except Exception as exc:  # never break the session
-        if ctx is not None:
-            _cleanup(ctx)
         log(state_dir, now, session_id, agent_id, f"error:{type(exc).__name__}")
         return 0
 
