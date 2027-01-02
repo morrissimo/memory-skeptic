@@ -428,8 +428,12 @@ def ev_write_bash(world: World, rng: random.Random) -> None:
         elif form == "cd":
             cmd = f"cd {folder} && echo x >> {name}"
             world.touch_folder(session, folder, record=False)
-            if folder == world.home(session):
-                world.note_file_evidence(session, folder, name)
+            # The matcher does not follow ``cd`` (decision G7, 2027-01-02): the bare name is
+            # a file-level hit in the *home* folder whenever a file of that name exists
+            # there (§3 matcher rule 4), whichever folder the command went into.
+            home = world.home(session)
+            if folder == home or (Path(home) / name).is_file():
+                world.note_file_evidence(session, home, name)
         else:
             cmd = f"python3 -c \"open('{path}','a').write('x')\""
             world.touch_folder(session, folder, record=False)
