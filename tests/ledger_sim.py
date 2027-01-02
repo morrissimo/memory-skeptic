@@ -770,6 +770,7 @@ def inv_i3(o: Observed) -> list[str]:
         excerpt_redo_used = False
         for prev, nxt in zip(js, js[1:]):
             if any(prev.at < t <= nxt.at for t in writes):
+                excerpt_redo_used = False  # a new write: its no-excerpt verdict gets its own re-audit
                 continue  # written again in between: a revert
             if any(prev.at <= t <= nxt.at for t in losses):
                 excerpt_redo_used = False
