@@ -180,6 +180,9 @@ class World:
     sub_evidence: dict[tuple[str, str], dict[str, TouchedFolder]] = field(default_factory=lambda: defaultdict(dict))
     # (session, agent) -> (time, CC_MEMORY_CHECK_SUBAGENTS on) of each SubagentStop.
     sub_stops: dict[tuple[str, str], list[tuple[float, bool]]] = field(default_factory=lambda: defaultdict(list))
+    # (session, agent) -> bare names from ``cd`` commands, with their record times, not yet
+    # in the home folder when written (``note_bare_name``).
+    bare_names: dict[tuple[str, str], list[tuple[str, float]]] = field(default_factory=lambda: defaultdict(list))
 
     @classmethod
     def create(cls, root: Path, driver: Driver, first_sight: bool = False,
@@ -240,6 +243,39 @@ class World:
         tf = evidence.setdefault(folder, TouchedFolder())
         tf.file_ev.setdefault(name, []).append(Ev(str(self.transcript(session, agent)), self.now))
 
+    def note_bare_name(self, session: str, name: str, agent: str = "main") -> None:
+        """A ``cd`` command of ``session``'s ``agent`` wrote to a bare ``name`` (decision G7,
+        spec §7 2027-01-02: the matcher does not follow ``cd``).
+
+        The matcher credits a bare name to the home folder if a file of that name is there
+        when the transcript is *scanned*, which may be after the record is written. So the
+        name gives home-folder file-level evidence now if the file exists, or else the
+        first time it is created there (``created``): the earliest a scan could see it.
+        """
+        home = self.home(session)
+        if (Path(home) / name).is_file():
+            self.note_file_evidence(session, home, name, agent)
+        else:
+            self.bare_names[(session, agent)].append((name, self.now))
+
+    def created(self, folder: str, name: str) -> None:
+        """``folder/name`` now exists: credit every pending bare name it matches (``note_bare_name``).
+
+        A subagent already stopped may have merged the hit into its parent, so the parent
+        is credited too.
+        """
+        for (session, agent), names in self.bare_names.items():
+            if self.home(session) != folder:
+                continue
+            for n, ts in [x for x in names if x[0] == name]:
+                names.remove((n, ts))
+                touched, evidence = self._ev_maps(session, agent)
+                touched.setdefault(folder, self.now)
+                evidence.setdefault(folder, TouchedFolder()).file_ev.setdefault(name, []).append(
+                    Ev(str(self.transcript(session, agent)), ts))
+                if agent != "main" and self.sub_stops[(session, agent)]:
+                    self.touched_at[session].setdefault(folder, self.now)
+
     def memory(self, project: str) -> str:
         """A project's memory folder, as the resolved path string the ledger is keyed by."""
         return str(self.projects_root / project / "memory")
@@ -284,6 +320,7 @@ class World:
         self.contents[a.hash] = data
         self.history[(folder, name)].append(a)
         self.current[(folder, name)] = a.hash
+        self.created(folder, name)
         self.last_written = (folder, name)
         if session is not None:
             self._ev_maps(session, agent or "main")[0].setdefault(folder, self.now)
@@ -466,10 +503,11 @@ def bash_write(world: World, rng: random.Random, session: str, agent: str) -> No
             world.touch_folder(session, folder, record=False, agent=agent)
             # The matcher does not follow ``cd`` (decision G7, 2027-01-02): the bare name is
             # a file-level hit in the *home* folder whenever a file of that name exists
-            # there (§3 matcher rule 4), whichever folder the command went into.
-            home = world.home(session)
-            if folder == home or (Path(home) / name).is_file():
-                world.note_file_evidence(session, home, name, agent)
+            # there at scan time (§3 matcher rule 4), whichever folder the command went into.
+            if folder == world.home(session):
+                world.note_file_evidence(session, folder, name, agent)
+            else:
+                world.note_bare_name(session, name, agent)
         else:
             cmd = f"python3 -c \"open('{path}','a').write('x')\""
             world.touch_folder(session, folder, record=False, agent=agent)
@@ -553,6 +591,7 @@ def ev_rename(world: World, rng: random.Random) -> None:
     world.current[(folder, name)] = None
     world.history[(folder, target)].append(Authorship(h, session, "main", "bash", world.now))
     world.current[(folder, target)] = h
+    world.created(folder, target)
     world.last_written = (folder, target)
     world.touched_at[session].setdefault(folder, world.now)
     world.note_file_evidence(session, folder, name)
