@@ -317,7 +317,7 @@ class Result:
 
 
 class EngineWorld:
-    """A fake Claude Code layout for the whole hook under the engine switch (Task 3.6).
+    """A fake Claude Code layout for the whole hook (Task 3.6).
 
     ``root/projects/<proj>/memory`` is the memory folder (``mem``) and transcripts are
     ``root/projects/<proj>/<session>.jsonl``, as Claude Code lays them out, so the
@@ -328,7 +328,7 @@ class EngineWorld:
     """
 
     def __init__(self, root: Path, project: str = "proj") -> None:
-        """Lay out the folders, the env (with the engine switch) and the fakes."""
+        """Lay out the folders, the env and the fakes."""
         self.root = root.resolve()
         self.projects = self.root / "projects"
         self.proj_dir = self.projects / project
@@ -339,12 +339,11 @@ class EngineWorld:
         self.clock = FakeClock()
         self.rt = FakeRuntime(pid=4242, clock=self.clock)
         self.runner = ScriptedRunner()
-        self.env_without_switch = {
+        self.env = {
             "CC_MEMORY_CHECK_PROJECTS_ROOT": str(self.projects),
             "CC_MEMORY_CHECK_STATE_DIR": str(self.state),
             "HOME": str(self.root / "home"),
         }
-        self.env = {**self.env_without_switch, "CC_MEMORY_CHECK_ENGINE": "ledger"}
         self.counter = 0
         self.lock_count = 0
         index = "".join(f"- [{n}]({n}) — note\n" for n in INDEXED)
@@ -514,17 +513,78 @@ class EngineWorld:
         self.append(session, {"type": "user", "message": {"content": "<task-notification>done</task-notification>"},
                               "origin": {"kind": "task-notification"}})
 
+    # -- subagents (PR 5) --
+
+    def sub_transcript(self, session: str, agent: str) -> Path:
+        """A subagent's transcript, where Claude Code writes it."""
+        return self.proj_dir / session / "subagents" / f"agent-{agent}.jsonl"
+
+    def sub_append(self, session: str, agent: str, rec: dict) -> None:
+        """Append one record to a subagent's transcript; start it with the parent's prompt if new."""
+        t = self.sub_transcript(session, agent)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        if not t.exists():
+            self._append_raw(t, session, {"type": "user", "message": {"content": "do the task"}})
+            self.tick(0.001)
+        self._append_raw(t, session, rec)
+
+    def sub_tool(self, session: str, agent: str, tool: str, tool_input: dict) -> None:
+        """Append a subagent record with one tool call."""
+        self.sub_append(session, agent, {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"t{self.counter}", "name": tool, "input": tool_input},
+        ]}})
+
+    def sub_write_tool(self, session: str, agent: str, name: str, folder: Path | None = None) -> Path:
+        """A subagent writes a memory file with the Write tool."""
+        self.tick()
+        p = self.path(name, folder)
+        body = f"# {name}\nversion {self.counter + 1}\n"
+        self.sub_tool(session, agent, "Write", {"file_path": str(p), "content": body})
+        self.write_file(name, body, folder)
+        return p
+
+    def sub_bash(self, session: str, agent: str, cmd: str, write: str | Path | None = None) -> None:
+        """A subagent runs a Bash command that appends a line to the ``>>`` target (or ``write``)."""
+        self.tick()
+        target = (write if isinstance(write, Path) else self.path(write)) if write else None
+        if target is None:
+            m = re.search(r">>\s*(\S+\.md)", cmd)
+            target = Path(m.group(1)) if m else None
+        self.sub_tool(session, agent, "Bash", {"command": cmd, "description": "run it"})
+        if target is not None:
+            self.counter += 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a") as f:
+                f.write(f"line {self.counter}\n")
+            os.utime(target, (self.now(), self.now()))
+
+    def sub_mcp(self, session: str, agent: str, name: str, folder: Path | None = None) -> Path:
+        """A subagent writes a memory file through an MCP file tool."""
+        self.tick()
+        p = self.write_file(name, None, folder)
+        self.sub_tool(session, agent, "mcp__fs__write_file", {"args": {"path": str(p), "content": p.read_text()}})
+        return p
+
+    def sub_stop(self, session: str, agent: str, subagents: str | None = None, agent_type: str = "general-purpose",
+                 rt: Runtime | None = None, out: io.StringIO | None = None) -> Result:
+        """Run one SubagentStop of ``agent``; ``subagents`` sets CC_MEMORY_CHECK_SUBAGENTS."""
+        env = dict(self.env)
+        if subagents is not None:
+            env["CC_MEMORY_CHECK_SUBAGENTS"] = subagents
+        return self.stop(session, event="SubagentStop", agent=agent, env=env, rt=rt, agent_type=agent_type, out=out)
+
     def stop(self, session: str, event: str = "Stop", agent: str | None = None,
-             env: dict[str, str] | None = None, rt: Runtime | None = None) -> Result:
-        """Run the hook for one Stop (or SubagentStop) of ``session``."""
+             env: dict[str, str] | None = None, rt: Runtime | None = None,
+             agent_type: str = "general-purpose", out: io.StringIO | None = None) -> Result:
+        """Run the hook for one Stop (or SubagentStop) of ``session``; ``out`` stands in for stdout."""
         self.tick()
         self.start(session)
         hook_input: dict[str, Any] = {"session_id": session, "transcript_path": str(self.transcript(session)),
                                       "hook_event_name": event, "cwd": str(self.proj_dir)}
         if agent is not None:
             hook_input["agent_id"] = agent
-            hook_input["agent_type"] = "general-purpose"
-        out, err = io.StringIO(), io.StringIO()
+            hook_input["agent_type"] = agent_type
+        out, err = out if out is not None else io.StringIO(), io.StringIO()
         code = memory_check.main(io.StringIO(json.dumps(hook_input)), out, env if env is not None else self.env,
                                  self.now(), self.runner, stderr=err, rt=rt if rt is not None else self.rt)
         return Result(code, out.getvalue(), err.getvalue())

@@ -1,4 +1,4 @@
-"""Ledger engine, Task 3.6: the orchestrator, steps 1–4 (one batch), behind the internal switch."""
+"""Ledger engine, Task 3.6: the orchestrator, steps 1–4 (one batch)."""
 
 import hashlib
 import os
@@ -8,7 +8,6 @@ import pytest
 import memory_check
 from ledger_helpers import EngineWorld, FakeRuntime, ew  # noqa: F401 - fixture
 from memory_check import (
-    ENGINE_ENV,
     OFFSET_ADVANCE_BYTES,
     Claim,
     FileEntry,
@@ -32,32 +31,10 @@ def ledger_files(ew: EngineWorld) -> list:
     return list(ew.state.glob("ledger-*")) + list(ew.state.glob("session-*"))
 
 
-# ---- the switch ----
+# ---- the engine path ----
 
 
-def test_switch_off_runs_v030_path(ew):  # inertness
-    ew.write_tool("s1", "a.md")
-    r = ew.stop("s1", env=ew.env_without_switch)
-    assert r.code == 0 and ew.runner.calls == 1  # v0.3.0 audited the Write
-    assert ledger_files(ew) == [] and list(ew.state.glob("rounds-*"))
-
-
-def test_switch_needs_the_exact_value(ew):
-    ew.write_tool("s1", "a.md")
-    ew.stop("s1", env={**ew.env_without_switch, ENGINE_ENV: "Ledger"})
-    assert ledger_files(ew) == []
-
-
-def test_subagent_stop_ignores_switch_until_pr5(ew):
-    ew.write_tool("s1", "a.md")
-    sub = ew.proj_dir / "s1" / "subagents" / "agent-ag1.jsonl"
-    sub.parent.mkdir(parents=True)
-    sub.write_text(ew.transcript("s1").read_text())
-    r = ew.stop("s1", event="SubagentStop", agent="ag1")
-    assert r.code == 0 and ledger_files(ew) == [] and ew.runner.calls == 1  # the v0.3.0 path ran
-
-
-def test_switch_on_stores_and_delivers(ew):  # PR 4: the switched path wakes Claude
+def test_stop_stores_and_delivers(ew):  # PR 4: the engine wakes Claude
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     r = ew.stop("s1")
@@ -106,7 +83,8 @@ def test_first_sight_audits_creating_write_and_keeps_old_files_baseline(ew):  # 
 
 def test_first_post_upgrade_write_is_audited(ew):  # §8 case 12: a session already running at upgrade
     ew.write_tool("s1", "a.md")
-    ew.stop("s1", env=ew.env_without_switch)  # v0.3.0 checked this turn
+    # What v0.3.0 left behind: its round state; a.md was checked by it, not by the ledger.
+    (ew.state / "rounds-s1-main.json").write_text('{"prompt_uuid": null, "rounds": 1, "last_findings": []}')
     ew.write_tool("s1", "b.md")
     ew.stop("s1")
     assert ew.entry("b.md").judged and ew.entry("a.md").judged  # a.md: redundant re-audit, as the spec says

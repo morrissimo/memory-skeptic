@@ -2,6 +2,7 @@
 (§3 steps 6–7; §8 cases 10 and 11; decision C)."""
 
 import hashlib
+import os
 
 import pytest
 
@@ -577,3 +578,44 @@ def test_format_wake_last_round_line_before_the_closing_line():
     lines = text.splitlines()
     assert lines[-3] == "3 more not shown. The next check will raise any that still apply."
     assert lines[-2] == LAST and lines[-1].startswith("Explain each finding to the user")
+
+
+# ---- pruning session records (Task 5.4) ----
+
+
+def test_prune_sessions_by_age_and_v030_leftovers(tmp_path):
+    now = 10_000_000.0
+    old, fresh = now - memory_check.SESSION_MAX_AGE - 1, now - 60
+    files = {
+        "session-old.json": old, "session-old.lock": old,
+        "session-new.json": fresh, "session-new.lock": fresh,
+        "rounds-x-main.json": fresh, "rounds-x-main.lock": fresh,  # v0.3.0: gone at any age
+        "ledger-aa.json": old, "ledger-aa.lock": old,  # never pruned
+        "memory_check.log": old,
+    }
+    for name, t in files.items():
+        (tmp_path / name).write_text("{}")
+        os.utime(tmp_path / name, (t, t))
+    memory_check.prune_sessions(tmp_path, now)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "ledger-aa.json", "ledger-aa.lock", "memory_check.log", "session-new.json", "session-new.lock",
+    ]
+
+
+def test_prune_sessions_missing_folder_does_not_raise(tmp_path):
+    memory_check.prune_sessions(tmp_path / "nope", 0.0)
+
+
+def test_a_delivery_prunes_old_sessions(ew):
+    stale = ew.state / "session-gone.json"
+    leftover = ew.state / "rounds-s0-main.json"
+    for f in (stale, leftover):
+        f.write_text("{}")
+    os.utime(stale, (1, 1))
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 0  # clean: nothing delivered, nothing pruned
+    assert stale.exists() and leftover.exists()
+    ew.runner.issue("b.md")
+    ew.write_tool("s1", "b.md")
+    assert ew.stop("s1").code == 2
+    assert not stale.exists() and not leftover.exists() and ew.session("s1") is not None

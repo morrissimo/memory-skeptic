@@ -95,10 +95,13 @@ def test_deliverable_needs_matching_agent_and_pending():
     ])
     # At the wake cap (PR 4: below it, ``unresolved`` is deliverable again; see test_ledger_delivery).
     capped = {"wakes": memory_check.MAX_ROUNDS}
-    assert decide(dinput(view("touched", [df("a.md", "h1")], led), **capped)).deliverable == []
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag2", **capped)).deliverable == []
     assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag1", **capped)).deliverable == [
         ("/m", "a.md", "k1")
     ]
+    # PR 5: the main session delivers what its subagents left (§4 "Hand-off"); another session does not.
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), **capped)).deliverable == [("/m", "a.md", "k1")]
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), session="s2", **capped)).deliverable == []
 
 
 @pytest.mark.parametrize("delivery", ["pending", "unresolved"])

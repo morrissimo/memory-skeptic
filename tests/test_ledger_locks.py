@@ -266,3 +266,13 @@ def test_group_and_other_bits_removed_owner_bits_untouched(tmp_path, rt):  # rev
     with short_lock(b / "x.lock", rt):
         pass
     assert (a.stat().st_mode & 0o777, b.stat().st_mode & 0o777) == (0o700, 0o700)
+
+
+def test_taking_a_lock_refreshes_its_mtime(tmp_path, rt):  # prune_sessions relies on it; verifier F6 (LOCK-noutime)
+    lock = tmp_path / "session-s1-main.lock"
+    lock.write_text("")
+    os.utime(lock, (0, 0))
+    with short_lock(lock, rt):
+        assert lock.stat().st_mtime > 0
+    memory_check.prune_sessions(tmp_path, lock.stat().st_mtime + 60)
+    assert lock.exists()

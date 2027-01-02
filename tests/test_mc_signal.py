@@ -13,9 +13,8 @@ from pathlib import Path
 import pytest
 
 import memory_check
-from memory_check import Terminated, rounds_path
+from memory_check import Ledger, Terminated, ledger_path, load_state
 from test_mc_hook import HOOK, FakeRunner, env, memory_file, outcomes, run, stop_input, write_transcript  # noqa: F401
-from test_mc_lock import hold_lock, lock_is_free
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM handling is POSIX only")
 
@@ -49,6 +48,12 @@ def start_hook(transcript: Path, env: dict[str, str], path_prefix: Path | None =
     proc.stdin.write(json.dumps(stop_input(transcript)))
     proc.stdin.close()
     return proc
+
+
+def no_claims(tmp_path: Path, env: dict[str, str]) -> bool:
+    """True if the memory folder's ledger exists and holds no claim (the check released its own)."""
+    data = load_state(ledger_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), tmp_path / "projects" / "proj" / "memory"))
+    return data is not None and all(e.claim is None for e in Ledger.from_json(data).files.values())
 
 
 def pid_alive(pid: int) -> bool:
@@ -104,8 +109,7 @@ def test_terminated_in_runner_logs_killed(tmp_path: Path, env: dict[str, str]) -
     runner = FakeRunner(exc=Terminated(signal.SIGTERM))
     assert run(stop_input(t), env, runner) == (0, "", "")
     assert outcomes(env) == ["start", "killed:SIGTERM"]
-    assert not rounds_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), "s1", None).exists()
-    assert lock_is_free(env)
+    assert no_claims(tmp_path, env)
 
 
 def test_sigterm_during_haiku_call_kills_child(tmp_path: Path, env: dict[str, str]) -> None:
@@ -144,26 +148,4 @@ def test_sigterm_during_haiku_call_kills_child(tmp_path: Path, env: dict[str, st
     assert code == 0, proc.stderr.read() if proc.stderr else ""
     assert outcomes(env) == ["start", "killed:SIGTERM"]
     assert not child_survived
-    assert lock_is_free(env)
-
-
-def test_sigterm_during_lock_wait_logs_killed(tmp_path: Path, env: dict[str, str]) -> None:
-    t = tmp_path / "t.jsonl"
-    write_transcript(t, "p1", [memory_file(tmp_path)])
-    fd = hold_lock(env)
-    try:
-        proc = start_hook(t, env)
-        try:
-            wait_for(lambda: outcomes(env) == ["start"])
-            time.sleep(0.3)  # let it get into the lock-wait loop
-            proc.send_signal(signal.SIGTERM)
-            code = proc.wait(timeout=10)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-    finally:
-        os.close(fd)
-    assert code == 0, proc.stderr.read() if proc.stderr else ""
-    assert outcomes(env) == ["start", "killed:SIGTERM"]
-    assert lock_is_free(env)
+    assert no_claims(tmp_path, env)

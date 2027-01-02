@@ -249,3 +249,31 @@ def test_non_utf8_file_judged_without_crash(ew):  # Review Focus 4
     assert e.judged and e.judged.hash == hashlib.sha256(raw).hexdigest()
     [p] = ew.runner.prompts_by_file("a.md")
     assert "ok \ufffd\ufffd bytes" in p and not any(line.startswith("error:") for line in ew.log())
+
+
+def test_file_back_before_step_2_keeps_its_entry(ew, monkeypatch):  # verifier N1, HookDriver seed 1216
+    # Step 1 sees a.md missing (moved away); it is back before step 2 takes the ledger lock.
+    for i in range(memory_check.MAX_FINDINGS + 2):
+        ew.runner.issue("a.md", problem=f"p{i}")
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")  # judged; 2 findings left pending
+    pending = [f.key for f in ew.entry("a.md").findings if f.delivery == "pending"]
+    calls = ew.runner.calls
+    moved = ew.mem / "a.tmp"
+    ew.path("a.md").rename(moved)
+    real = memory_check._checkpoint
+
+    def back_after_scan(name: str) -> None:
+        """Move a.md back once step 1 has listed the folder."""
+        real(name)
+        if name == "scanned" and moved.exists():
+            moved.rename(ew.path("a.md"))
+
+    monkeypatch.setattr(memory_check, "_checkpoint", back_after_scan)
+    ew.stop("s1")
+    monkeypatch.setattr(memory_check, "_checkpoint", real)
+    assert not any(line.startswith("gone:") for line in ew.log())
+    assert ew.entry("a.md").judged is not None
+    ew.stop("s1")
+    assert ew.runner.calls == calls  # not audited again
+    assert pending and all(any(f.key == k for f in ew.entry("a.md").findings) for k in pending)

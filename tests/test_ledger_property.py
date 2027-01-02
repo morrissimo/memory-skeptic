@@ -21,12 +21,23 @@ from ledger_sim import (
     check_decision,
     check_invariants,
     do_stop,
+    do_subagent_stop,
     drop_stale,
     has_finding,
     killed_before_delivery,
     run_seed,
 )
-from memory_check import Decision, FileEntry, FolderView, JudgedRec, Ledger, StoredFinding, ledger_path
+from memory_check import (
+    Decision,
+    ExemptRec,
+    FileEntry,
+    FolderView,
+    JudgedRec,
+    Ledger,
+    StoredFinding,
+    ledger_path,
+    save_state,
+)
 
 SEEDS = range(int(os.environ.get("MC_PROPERTY_SEEDS", "200")))
 PR1_KINDS = ["write_tool", "write_unseen", "revert", "delete", "stop"]
@@ -43,6 +54,9 @@ PR3_HOOK_KINDS = ["write_tool", "write_unseen", "write_bash", "revert", "delete"
                   "second_session", "step", "step", "runner_return", "runner_return", "runner_fail", "ledger_loss"]
 # PR 4: signals, and prompts that do or do not reset the wake count.
 HOOK_KINDS = PR3_HOOK_KINDS + ["sigterm", "sigkill", "prompt_human", "prompt_coordinator", "notification"]
+# PR 5: subagents write, and stop with CC_MEMORY_CHECK_SUBAGENTS on or off.
+SUB_KINDS = ["subagent_write_tool", "subagent_write_bash", "subagent_stop_on", "subagent_stop_off"]
+HOOK_KINDS = HOOK_KINDS + SUB_KINDS
 HOOK_SEEDS = range(int(os.environ.get("MC_HOOK_PROPERTY_SEEDS", "100")))
 # Writes with record→write gaps racing first sight and ledger loss (review B1/S5).
 HOOK_FIRST_SIGHT_KINDS = ["write_tool", "write_bash", "ledger_loss", "stop", "step", "runner_return"]
@@ -85,6 +99,10 @@ def test_hook_driver_exercises_overlap_and_judges(tmp_path):
     for prefix in ("deferred:", "unclaimed:", "issues:"):
         assert any(line.startswith(prefix) for line in log), prefix
     assert any(line.startswith("fail:") and line.endswith(":ScriptedFailure") for line in log)
+    # PR 5: subagents write and stop both ways, and some of their writes are exempted.
+    for prefix in ("subagent_stop_on s", "subagent_stop_off s", "write_tool s0/", "write_bash/"):
+        assert any(e.startswith(prefix) for e in events), prefix
+    assert any(line.startswith("subagent writes not checked:") and not line.endswith(": 0") for line in log)
 
 
 def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
@@ -94,10 +112,10 @@ def test_oracle_catches_a_hook_that_never_commits(tmp_path, monkeypatch):
     assert len(caught) == 5
 
 
-def _caught(tmp_path: Path, prefix: str, seeds: range, kinds: list[str] = HOOK_KINDS) -> list[int]:
+def _caught(tmp_path: Path, prefix: str, seeds: range, kinds: list[str] = HOOK_KINDS, **kw) -> list[int]:
     """Seeds whose run reports a violation starting with ``prefix``."""
     return [s for s in seeds
-            if any(v.startswith(prefix) for v in run_seed(s, HookDriver(tmp_path / str(s)), kinds=kinds))]
+            if any(v.startswith(prefix) for v in run_seed(s, HookDriver(tmp_path / str(s)), kinds=kinds, **kw))]
 
 
 def test_oracle_i2_catches_findings_left_issued_but_never_shown(tmp_path, monkeypatch):
@@ -179,6 +197,40 @@ def test_oracle_g10_catches_a_check_with_no_outcome(tmp_path, monkeypatch):
     real = memory_check._log
     monkeypatch.setattr(memory_check, "_log", lambda ctx, outcome: None if outcome == "clean" else real(ctx, outcome))
     assert _caught(tmp_path, "G10 ", range(10))
+
+
+SUB_ORACLE_KINDS = ["write_tool", "write_bash", "stop", "step", "runner_return"] + SUB_KINDS * 2
+
+
+@pytest.mark.parametrize("parent_wrote", [False, True])
+def test_oracle_allows_only_a_subagent_only_exemption(tmp_path, parent_wrote):  # PR 5, §8 I1′
+    # Random walks cannot show this: binding rule (b) unbinds an exemption for a parent with
+    # earlier evidence in the folder, so a wrong exemption is re-audited anyway. Built by hand.
+    world = World.create(tmp_path, DecideDriver(tmp_path))
+    folder, name = world.home("s1"), "a.md"
+    if parent_wrote:
+        world.tool_write_record("s1", Path(folder) / name)
+        world.write(folder, name, "s1", "main", "tool")
+    world.now += 10
+    world.tool_write_record("s1", Path(folder) / name, agent="ag1")
+    a = world.write(folder, name, "s1", "ag1", "tool")
+    world.now += 10
+    do_subagent_stop(world, "s1", "ag1", on=False)
+    world.now += 10
+    world.stops["s1"].append(world.now)
+    entry = FileEntry(exempt=ExemptRec(a.hash, a.at, 1, "ag1"))
+    save_state(ledger_path(world.state_dir, Path(folder)), Ledger(folder, {name: entry}).to_json())
+    found = check_invariants(world, world.state_dir, [], [], enabled=("I1′",))
+    assert bool(found) == parent_wrote and all("exempt, not allowed: the parent wrote" in v for v in found)
+
+
+def test_oracle_catches_a_subagent_stop_that_never_hands_off(tmp_path, monkeypatch):  # PR 5
+    # Without the evidence merge, the parent never audits what its subagents left.
+    import memory_check
+    monkeypatch.setattr(memory_check, "merge_subagent_evidence", lambda *a, **k: None)
+    # No session touches its home folder at the start, so only the merge can bind a
+    # subagent's folder-level write to the parent.
+    assert _caught(tmp_path, "I1′", range(20), kinds=SUB_ORACLE_KINDS, home_touched=frozenset())
 
 
 @pytest.mark.parametrize("seed", SEEDS)

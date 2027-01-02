@@ -7,12 +7,11 @@ import stat
 import subprocess
 import unicodedata
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 import memory_check
-from memory_check import MAX_ROUNDS, main, resolve_transcript
+from memory_check import main, resolve_transcript
 
 REPO = Path(__file__).resolve().parent.parent
 HOOK = REPO / "hooks" / "memory_check.py"
@@ -83,6 +82,14 @@ def stop_input(transcript: Path) -> dict:
     return {"session_id": "s1", "transcript_path": str(transcript), "hook_event_name": "Stop", "stop_hook_active": False}
 
 
+def ledger(env: dict[str, str], memory: Path) -> memory_check.Ledger:
+    """The stored ledger of ``memory``'s folder."""
+    path = memory_check.ledger_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), memory.parent)
+    data = memory_check.load_state(path)
+    assert data is not None
+    return memory_check.Ledger.from_json(data)
+
+
 def log_text(env: dict[str, str]) -> str:
     """Contents of the hook log, or empty."""
     f = Path(env["CC_MEMORY_CHECK_STATE_DIR"]) / "memory_check.log"
@@ -149,29 +156,10 @@ def test_runner_failure_after_start_logs_error(tmp_path: Path, env: dict[str, st
     write_transcript(t, "p1", [memory_file(tmp_path)])
     out, err = io.StringIO(), io.StringIO()
     assert main(io.StringIO(json.dumps(stop_input(t))), out, env, 1_000_000.0, boom, stderr=err) == 0
-    assert outcomes(env) == ["start", "error:TimeoutExpired"]
-
-
-def test_writes_gone_on_rescan_logs_no_writes(
-    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real = memory_check.scan_transcript
-    calls: list[int] = []
-
-    def first_only(*args: Any, **kwargs: Any) -> tuple[str | None, list[Path], list[dict]]:
-        """Return the real scan the first time, then a scan with no memory writes."""
-        calls.append(1)
-        if len(calls) == 1:
-            return real(*args, **kwargs)
-        return None, [], []
-
-    monkeypatch.setattr(memory_check, "scan_transcript", first_only)
-    t = tmp_path / "t.jsonl"
-    write_transcript(t, "p1", [memory_file(tmp_path)])
-    runner = FakeRunner(ISSUE)
-    assert run(stop_input(t), env, runner) == (0, "", "")
-    assert runner.prompts == []
-    assert outcomes(env) == ["start", "no writes"]
+    # A failed call is logged per file version; the version is still owed.
+    [start, fail, left] = outcomes(env)
+    assert (start, left) == ("start", "left:1")
+    assert fail.startswith("fail:") and fail.endswith(":TimeoutExpired")
 
 
 def test_clean_findings_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
@@ -300,41 +288,23 @@ def test_issues_on_stop_rewake_via_stderr_exit_2(tmp_path: Path, env: dict[str, 
     assert (code, out) == (2, "")
     assert "round 1/5" in err and "said once" in err
     assert "issues:1" in log_text(env)
-    # Second round carries previous findings into the prompt.
+    # Claude edits the memory: the new version's check carries the old findings.
+    m = Path(json.loads(t.read_text().splitlines()[1])["message"]["content"][0]["input"]["file_path"])
+    m.write_text("Pat usually wants tabs")
+    with t.open("a") as f:
+        rec = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": str(m)}}]}}
+        f.write(json.dumps(rec) + "\n")
     runner = FakeRunner(ISSUE)
     _, _, err2 = run(stop_input(t), env, runner)
     assert "round 2/5" in err2
     assert "PREVIOUS FINDINGS" in runner.prompts[0]
 
 
-def test_cap_reached_silent_after_five_blocks(tmp_path: Path, env: dict[str, str]) -> None:
-    t = tmp_path / "t.jsonl"
-    write_transcript(t, "p1", [memory_file(tmp_path)])
-    for _ in range(MAX_ROUNDS):
-        code, _, err = run(stop_input(t), env, FakeRunner(ISSUE))
-        assert code == 2 and "memory check" in err
-    runner = FakeRunner(ISSUE)
-    assert run(stop_input(t), env, runner) == (0, "", "")
-    assert runner.prompts == []
-    assert "cap reached" in log_text(env)
-
-
-def test_new_prompt_resets_rounds(tmp_path: Path, env: dict[str, str]) -> None:
-    t = tmp_path / "t.jsonl"
-    m = memory_file(tmp_path)
-    write_transcript(t, "p1", [m])
-    for _ in range(MAX_ROUNDS):
-        run(stop_input(t), env, FakeRunner(ISSUE))
-    write_transcript(t, "p2", [m])
-    _, _, err = run(stop_input(t), env, FakeRunner(ISSUE))
-    assert "round 1/5" in err
-
-
 def test_runner_exception_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path)])
     assert run(stop_input(t), env, FakeRunner(exc=subprocess.TimeoutExpired("claude", 90))) == (0, "", "")
-    assert "error:TimeoutExpired" in log_text(env)
+    assert ":TimeoutExpired" in log_text(env)
 
 
 def test_unparseable_output_silent_and_logged(tmp_path: Path, env: dict[str, str]) -> None:
@@ -477,7 +447,8 @@ def test_schema_failure_envelope_logs_unparseable(tmp_path: Path, env: dict[str,
     write_transcript(t, "p1", [memory_file(tmp_path)])
     prose = 'I tried `{"why": "the schema"}` three times but could not produce output matching it.'
     assert run(stop_input(t), env, FakeRunner(envelope(num_turns=5, result=prose))) == (0, "", "")
-    assert outcomes(env) == ["start", "unparseable", "clean"]
+    [start, unparseable, left] = outcomes(env)
+    assert (start, left) == ("start", "left:1") and unparseable.startswith("unparseable:")
 
 
 def test_nonzero_exit_with_envelope_logs_error(tmp_path: Path, env: dict[str, str]) -> None:
@@ -487,7 +458,7 @@ def test_nonzero_exit_with_envelope_logs_error(tmp_path: Path, env: dict[str, st
     write_transcript(t, "p1", [memory_file(tmp_path)])
     proc = run_hook_cli(bin_dir, t, env)
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
-    assert outcomes(env)[-1] == "error:RuntimeError"
+    assert outcomes(env)[-2].endswith(":RuntimeError") and outcomes(env)[-1] == "left:1"
 
 
 def test_huge_written_memory_is_truncated_in_prompt(tmp_path: Path, env: dict[str, str]) -> None:
@@ -522,25 +493,25 @@ def test_subagent_without_transcript_logs_no_transcript(env: dict[str, str]) -> 
 # --- #22: partial checks and missing transcripts in the log ---
 
 
-@pytest.mark.parametrize(
-    ("reply", "outcome"),
-    [(CLEAN, "clean (partial: 1 cut, 0 hidden)"), (ISSUE, "issues:1 (partial: 1 cut, 0 hidden)")],
-)
-def test_cut_file_marks_outcome_partial(tmp_path: Path, env: dict[str, str], reply: str, outcome: str) -> None:
+@pytest.mark.parametrize(("reply", "outcome"), [(CLEAN, "issues:1"), (ISSUE, "issues:2")])
+def test_cut_file_gets_a_too_large_finding(tmp_path: Path, env: dict[str, str], reply: str, outcome: str) -> None:
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_001)])
-    run(stop_input(t), env, FakeRunner(reply))
+    _, _, err = run(stop_input(t), env, FakeRunner(reply))
     assert outcomes(env) == ["start", outcome]
+    assert "[too-large]" in err
 
 
-def test_hidden_file_marks_outcome_partial(tmp_path: Path, env: dict[str, str]) -> None:
+def test_files_over_the_batch_budget_are_audited_in_more_calls(tmp_path: Path, env: dict[str, str]) -> None:
     files = [memory_file(tmp_path, f"{n}.md", "x" * 10_000) for n in "abcd"]
     # memory_file indexes only the last file it wrote; index all four so the index check stays quiet.
     (files[0].parent / "MEMORY.md").write_text("".join(f"- [{f.stem}]({f.name}) — test\n" for f in files))
     t = tmp_path / "t.jsonl"
     write_transcript(t, "p1", files)
-    run(stop_input(t), env, FakeRunner(CLEAN))
-    assert outcomes(env) == ["start", "clean (partial: 0 cut, 1 hidden)"]
+    runner = FakeRunner(CLEAN)
+    run(stop_input(t), env, runner)
+    assert outcomes(env) == ["start", "clean"]
+    assert len(runner.prompts) == 2  # 40 000 characters: no file is hidden, the last goes in a second call
 
 
 def test_file_at_the_limit_is_not_partial(tmp_path: Path, env: dict[str, str]) -> None:
@@ -548,13 +519,6 @@ def test_file_at_the_limit_is_not_partial(tmp_path: Path, env: dict[str, str]) -
     write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_000)])
     run(stop_input(t), env, FakeRunner(CLEAN))
     assert outcomes(env) == ["start", "clean"]
-
-
-def test_unparseable_stays_bare_and_final_outcome_is_partial(tmp_path: Path, env: dict[str, str]) -> None:
-    t = tmp_path / "t.jsonl"
-    write_transcript(t, "p1", [memory_file(tmp_path, body="Q" * 10_001)])
-    run(stop_input(t), env, FakeRunner("not json"))
-    assert outcomes(env) == ["start", "unparseable", "clean (partial: 1 cut, 0 hidden)"]
 
 
 def test_stop_with_missing_transcript_logs_transcript_missing(tmp_path: Path, env: dict[str, str]) -> None:
@@ -611,15 +575,16 @@ def haiku_issues(n: int, file: str = "m.md") -> str:
 
 def test_findings_capped_at_eight_with_total_logged(tmp_path: Path, env: dict[str, str]) -> None:
     t = tmp_path / "t.jsonl"
-    write_transcript(t, "p1", [memory_file(tmp_path)])
+    m = memory_file(tmp_path)
+    write_transcript(t, "p1", [m])
     code, _, err = run(stop_input(t), env, FakeRunner(haiku_issues(11)))
     assert code == 2
     assert sum(1 for ln in err.splitlines() if ln.startswith("- ")) == 8
     assert "11 issues, showing 8" in err
     assert "3 more not shown." in err
-    assert outcomes(env)[-1] == "issues:11"
-    state = memory_check.rounds_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), "s1", None)
-    assert len(json.loads(state.read_text())["last_findings"]) == 8
+    assert outcomes(env)[-1] == "issues:8"  # delivered; the other 3 stay stored for the next wake-up
+    findings = ledger(env, m).files["m.md"].findings
+    assert [f.delivery for f in findings].count("pending") == 3 and len(findings) == 11
 
 
 def test_index_finding_shown_before_haiku_findings(tmp_path: Path, env: dict[str, str]) -> None:
@@ -667,7 +632,8 @@ def _cc_or_cf(text: str) -> list[str]:
 def test_reason_has_no_control_or_format_chars(tmp_path: Path, env: dict[str, str]) -> None:
     f = memory_file(tmp_path)
     # No NUL: no filesystem takes it in a name.
-    hostile = f.parent / "bad\x1b[2J\x7f\u200b\u202e\ufeffname.md"
+    # No "[": the matcher reads a path with one as a glob, so it would name only the folder.
+    hostile = f.parent / "bad\x1b2J\x7f\u200b\u202e\ufeffname.md"
     try:
         hostile.write_text("x")
     except OSError:
@@ -685,10 +651,9 @@ def test_reason_has_no_control_or_format_chars(tmp_path: Path, env: dict[str, st
     assert code == 2
     assert "[index]" in err  # the hostile file is unindexed
     assert [ch for ch in _cc_or_cf(err) if ch != "\n"] == []
-    state = memory_check.rounds_path(Path(env["CC_MEMORY_CHECK_STATE_DIR"]), "s1", None)
-    saved = json.loads(state.read_text())["last_findings"]
+    saved = [f for e in ledger(env, f).files.values() for f in e.findings]
     assert len(saved) == 2
-    assert all(_cc_or_cf(v) == [] for finding in saved for v in finding.values())
+    assert all(_cc_or_cf(v) == [] for x in saved for v in x.body.values())
 
 
 def test_hook_timeout_default_when_unset() -> None:
@@ -728,4 +693,5 @@ def test_too_little_time_logs_no_time_and_skips_haiku(tmp_path: Path, env: dict[
     runner = FakeRunner(ISSUE)
     assert run(stop_input(t), {**env, "CC_MEMORY_CHECK_HOOK_TIMEOUT": "15"}, runner) == (0, "", "")
     assert runner.prompts == []
-    assert outcomes(env) == ["start", "no time"]
+    [start, owed, final] = outcomes(env)
+    assert (start, final) == ("start", "no time") and owed.startswith("owed:")
