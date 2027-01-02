@@ -2889,10 +2889,6 @@ class CheckState:
     touched: dict[str, TouchedFolder] = field(default_factory=dict)
     first_ts: float | None = None
     outcome: str | None = None
-    # Where step 1's scan ended (offset and anchor): ``deliver`` looks for reset records
-    # written after it (``_late_reset``). None: not known, no look.
-    scan_end: int | None = None
-    scan_anchor: str | None = None
 
 
 @dataclass
@@ -3064,6 +3060,8 @@ class _Pass:
     partial: bool = False
     # The end offset of the scan's last wake-reset record (``is_wake_reset``), or None.
     reset_end: int | None = None
+    # The stored (offset, anchor) the scan started from.
+    read: tuple[int, str | None] = (0, None)
 
 
 def _reset_end(scan: ScanResult) -> int | None:
@@ -3090,17 +3088,21 @@ def _apply_reset(rec: SessionRec, end: int) -> None:
 
 
 def _late_reset(ctx: CheckContext) -> int | None:
-    """Lock-free: where the last wake-reset record written since this check's scan ends, or None.
+    """Lock-free: where the last wake-reset record past the stored scan position ends, or None.
 
     ``deliver`` applies it before taking a wake (review S3): a prompt typed while this
     check was in Haiku starts a new round, and this check's wake-up, coming after it,
-    is that round's first. None if the transcript was rewritten meanwhile or can't be read.
+    is that round's first. The scan starts at the session's stored position, not this
+    check's own, so a rewrite that another Stop has already rescanned does not hide the
+    prompt (verifier V2a). None if the transcript was rewritten since the stored
+    position (no Stop has rescanned it yet: nothing in it is known to be new, N1), or
+    if the record or the transcript can't be read.
     """
-    st = ctx.state
-    if st.scan_end is None:
+    sess = _read_session(ctx)
+    if sess is None:
         return None
     try:
-        scan = scan_delta(ctx.transcript, st.scan_end, st.scan_anchor, _maybe_prompt)
+        scan = scan_delta(ctx.transcript, sess.offset, sess.anchor, _maybe_prompt)
     except OSError:
         return None
     return None if scan.rescanned else _reset_end(scan)
@@ -3151,7 +3153,7 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
     reset_end = _reset_end(scan)
     if partial:
         return _Pass(mf, scan, new_ev, touched, added, first_ts, [], Decision(), [], partial=True,
-                     reset_end=reset_end)
+                     reset_end=reset_end, read=(offset, anchor))
     covered = [str(f) for f in (mf.home, mf.extra) if f is not None] + list(touched)
     ledgers: dict[str, Ledger | None] = {}
     corrupt: list[LedgerFile] = []
@@ -3189,7 +3191,8 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
         session=ctx.session_id, agent=agent, now=wall, folders=views, touched=touched, first_ts=first_ts,
         wakes=wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
     ))
-    return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt, reset_end=reset_end)
+    return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt, reset_end=reset_end,
+                 read=(offset, anchor))
 
 
 def _read_session(ctx: CheckContext) -> SessionRec | None:
@@ -3287,7 +3290,6 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
 
     # ---- steps 3–5: audit in batches, re-claim changed files, poll others' claims ----
     st.touched, st.first_ts = p.touched, p.first_ts
-    st.scan_end, st.scan_anchor = p.scan.offset, p.scan.anchor
     audit = audit_batches(ctx, st.claims, [st.items[k] for k in st.claims], poll=poll)
 
     # ---- steps 6–7: deliver (or store at the cap) ----
@@ -3409,11 +3411,18 @@ def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning:
     first, or a ``deliver`` that found the prompt after its own scan (review S3), has
     applied the same reset, and may have taken a wake since. A rescan of a rewritten
     transcript resets nothing by itself (review N1): its records may all be old, so
-    everything in it up to where it ended counts as seen.
+    everything in it up to where it ended counts as seen. A rescan whose starting
+    position another Stop has since moved is stale (verifier V2b): it merges its
+    evidence but moves neither the position nor ``reset_at`` back, or a reset applied
+    since would apply again.
     """
 
     def fn(rec: SessionRec) -> None:
         """Merge and move the position in the locked record."""
+        if p.scan.rescanned and (rec.offset, rec.anchor) != p.read:
+            merge_touched(rec.touched, p.new_ev)
+            rec.first_ts = _min_ts(rec.first_ts, p.first_ts)
+            return
         if p.scan.rescanned:
             # New offsets: nothing in the rewritten transcript, up to its end now, is new.
             rec.reset_at = p.scan.start + p.scan.unscanned_bytes

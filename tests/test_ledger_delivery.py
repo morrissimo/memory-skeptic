@@ -398,17 +398,103 @@ def test_prompt_typed_during_a_check_is_applied_once(ew):  # review S3: the next
     assert ew.session("s1").wakes == 2 and ew.session("s1").resets == 2
 
 
+def rewrite_transcript(ew: EngineWorld, session: str = "s1", keep: int | None = None,
+                       pad: int = 0) -> None:
+    """Rewrite the transcript in place: its last line changes, so the next scan restarts
+    at 0. ``keep`` also cuts it to its first ``keep`` lines (shortened); ``pad`` adds
+    that many spaces inside the first record, moving every old record's end past
+    where the stored position was."""
+    t = ew.transcript(session)
+    lines = t.read_text().splitlines(keepends=True)[:keep]
+    lines[0] = lines[0].replace('{"', "{" + " " * pad + '"', 1)
+    lines[-1] = lines[-1].replace('{"timestamp"', '{ "timestamp"', 1)
+    t.write_text("".join(lines))
+
+
+def run_to(sched: Scheduler, name: str, at: str) -> None:
+    """Step worker ``name`` until it parks at checkpoint ``at``."""
+    while sched.step(name) != at:
+        pass
+
+
+def test_prompt_after_a_rewrite_during_a_check_is_seen_by_that_check(ew):  # verifier V2a
+    # A is in Haiku; the transcript is rewritten and R rescans it; then the person types.
+    # A's wake-up comes after the prompt: round 1 of the new round, not the last of the old.
+    past_start(ew)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    set_wakes(ew, MAX_ROUNDS - 1)
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        run_to(sched, "A", "runner")
+        rewrite_transcript(ew)
+        assert ew.stop("s1").code == 0  # R: rescans, polls A's claim, records its position
+        ew.prompt("s1")
+        sched.run_all()
+    ew.runner.hook = None
+    assert a.result.code == 2 and f"(round 1/{MAX_ROUNDS})" in a.result.err
+
+
+def test_rewrite_during_a_check_alone_does_not_reset(ew):  # verifier V6 (LATE-rescan), N1
+    past_start(ew)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    set_wakes(ew, MAX_ROUNDS - 1)
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        a = sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        run_to(sched, "A", "runner")
+        # No Stop rescans it and no prompt is typed; the old first prompt now ends past
+        # the stored position, but it is not new.
+        rewrite_transcript(ew, pad=100_000)
+        sched.run_all()
+    ew.runner.hook = None
+    assert a.result.code == 2 and f"(round {MAX_ROUNDS}/{MAX_ROUNDS})" in a.result.err
+
+
+def test_a_stale_rescan_does_not_move_the_position_back(ew):  # verifier V2b
+    # A rescans a rewritten transcript and is held before step 2. R rescans and records;
+    # the person types; B applies that reset. A's late save must not move the position
+    # back, or the next Stop would apply the same prompt's reset again.
+    past_start(ew)
+    for n in ("a.md", "b.md", "c.md"):
+        ew.runner.issue(n)
+    rewrite_transcript(ew)  # the line before the stored offset changes
+    ew.write_tool("s1", "a.md")
+    with Scheduler(0, ew.clock) as sched:
+        sched.spawn("A", lambda: ew.stop("s1", rt=sched.runtime("A")))
+        run_to(sched, "A", "scanned")
+        assert ew.stop("s1").code == 2  # R: rescans, records, audits a.md, wakes
+        ew.prompt("s1")
+        assert f"(round 1/{MAX_ROUNDS})" in deliver_once(ew, "b.md").err  # B applies the reset
+        sched.run_all()
+    assert ew.session("s1").resets == 2
+    r = deliver_once(ew, "c.md")
+    assert f"(round 2/{MAX_ROUNDS})" in r.err and ew.session("s1").resets == 2
+
+
+def test_shortened_transcript_then_a_new_prompt_resets(ew):  # verifier V6 (N1-noat)
+    past_start(ew)
+    set_wakes(ew, MAX_ROUNDS)
+    ew.runner.issue("a.md")
+    ew.write_tool("s1", "a.md")
+    assert ew.stop("s1").code == 0  # at the cap: stored
+    rewrite_transcript(ew, pad=100_000)  # rescanned: reset_at moves to its end, far out
+    assert ew.stop("s1").code == 0 and ew.session("s1").reset_at > 100_000
+    rewrite_transcript(ew, keep=2)  # now far shorter than the stored reset_at
+    assert ew.stop("s1").code == 0 and ew.session("s1").wakes == MAX_ROUNDS
+    ew.prompt("s1")
+    assert ew.stop("s1").code == 2 and ew.session("s1").wakes == 1
+
+
 def test_rewritten_transcript_does_not_reset_wakes_by_itself(ew):  # review N1
     past_start(ew)
     set_wakes(ew, MAX_ROUNDS)
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     assert ew.stop("s1").code == 0  # at the cap: stored
-    # The transcript is rewritten (its last line changes): the next scan restarts at 0.
-    t = ew.transcript("s1")
-    lines = t.read_text().splitlines(keepends=True)
-    lines[-1] = lines[-1].replace('{"timestamp"', '{ "timestamp"', 1)
-    t.write_text("".join(lines))
+    rewrite_transcript(ew)  # the next scan restarts at 0
     r = ew.stop("s1")
     assert r.code == 0 and ew.session("s1").wakes == MAX_ROUNDS
     assert ew.entry("a.md").findings[0].delivery == "unresolved"
