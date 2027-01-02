@@ -7,12 +7,11 @@ import stat
 import subprocess
 import unicodedata
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 import memory_check
-from memory_check import MAX_ROUNDS, main, resolve_transcript
+from memory_check import main, resolve_transcript
 
 REPO = Path(__file__).resolve().parent.parent
 HOOK = REPO / "hooks" / "memory_check.py"

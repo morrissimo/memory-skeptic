@@ -169,8 +169,17 @@ class World:
     # session -> SIGKILLs of its checks; (session, fake-mono seconds) per check that returned.
     sigkills: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     durations: list[tuple[str, float]] = field(default_factory=list)
-    # (session, outcome) for every log line.
+    # (session key, outcome) for every log line; a subagent's key is "session/agent".
     session_log: list[tuple[str, str]] = field(default_factory=list)
+    # -- subagents (PR 5) --
+    # session -> its subagents' ids, in order of first write.
+    agents: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    # (session, agent) -> folder -> first time the subagent wrote to or touched it.
+    sub_touched_at: dict[tuple[str, str], dict[str, float]] = field(default_factory=lambda: defaultdict(dict))
+    # (session, agent) -> folder -> the evidence the subagent's transcript holds.
+    sub_evidence: dict[tuple[str, str], dict[str, TouchedFolder]] = field(default_factory=lambda: defaultdict(dict))
+    # (session, agent) -> (time, CC_MEMORY_CHECK_SUBAGENTS on) of each SubagentStop.
+    sub_stops: dict[tuple[str, str], list[tuple[float, bool]]] = field(default_factory=lambda: defaultdict(list))
 
     @classmethod
     def create(cls, root: Path, driver: Driver, first_sight: bool = False,
@@ -207,22 +216,29 @@ class World:
                 w.touch_folder(s, w.home(s))
         return w
 
-    def touch_folder(self, session: str, folder: str, record: bool = True) -> None:
-        """Record folder-level evidence: ``session`` touched ``folder`` now without naming a file.
+    def _ev_maps(self, session: str, agent: str) -> tuple[dict[str, float], dict[str, TouchedFolder]]:
+        """The touched-at and evidence maps of ``session``'s ``agent`` (``main`` or a subagent)."""
+        if agent == "main":
+            return self.touched_at[session], self.evidence[session]
+        return self.sub_touched_at[(session, agent)], self.sub_evidence[(session, agent)]
 
-        With ``record``, also append the ``ls`` that did it to the transcript.
+    def touch_folder(self, session: str, folder: str, record: bool = True, agent: str = "main") -> None:
+        """Record folder-level evidence: ``session`` (its ``agent``) touched ``folder`` now
+        without naming a file. With ``record``, also append the ``ls`` that did it to the transcript.
         """
-        self.touched_at[session].setdefault(folder, self.now)
-        tf = self.evidence[session].setdefault(folder, TouchedFolder())
-        tf.folder_ev.append(Ev(str(self.transcript(session)), self.now))
+        touched, evidence = self._ev_maps(session, agent)
+        touched.setdefault(folder, self.now)
+        tf = evidence.setdefault(folder, TouchedFolder())
+        tf.folder_ev.append(Ev(str(self.transcript(session, agent)), self.now))
         if record:
-            self.bash_record(session, f"ls {folder}")
+            self.bash_record(session, f"ls {folder}", agent)
 
-    def note_file_evidence(self, session: str, folder: str, name: str) -> None:
-        """Record file-level evidence: ``session``'s transcript names ``folder/name`` now."""
-        self.touched_at[session].setdefault(folder, self.now)
-        tf = self.evidence[session].setdefault(folder, TouchedFolder())
-        tf.file_ev.setdefault(name, []).append(Ev(str(self.transcript(session)), self.now))
+    def note_file_evidence(self, session: str, folder: str, name: str, agent: str = "main") -> None:
+        """Record file-level evidence: the transcript of ``session``'s ``agent`` names ``folder/name`` now."""
+        touched, evidence = self._ev_maps(session, agent)
+        touched.setdefault(folder, self.now)
+        tf = evidence.setdefault(folder, TouchedFolder())
+        tf.file_ev.setdefault(name, []).append(Ev(str(self.transcript(session, agent)), self.now))
 
     def memory(self, project: str) -> str:
         """A project's memory folder, as the resolved path string the ledger is keyed by."""
@@ -236,9 +252,12 @@ class World:
         """Every memory folder, in a fixed order."""
         return [self.memory(p) for p in PROJECTS]
 
-    def transcript(self, session: str) -> Path:
-        """The session's transcript, at the path Claude Code uses."""
-        return self.projects_root / SESSIONS[session] / f"{session}.jsonl"
+    def transcript(self, session: str, agent: str = "main") -> Path:
+        """The transcript of ``session`` (or of its subagent ``agent``), at the path Claude Code uses."""
+        main = self.projects_root / SESSIONS[session] / f"{session}.jsonl"
+        if agent == "main":
+            return main
+        return main.parent / session / "subagents" / f"agent-{agent}.jsonl"
 
     def short(self, folder: str) -> str:
         """A folder as its project name, for traces."""
@@ -267,37 +286,50 @@ class World:
         self.current[(folder, name)] = a.hash
         self.last_written = (folder, name)
         if session is not None:
-            self.touched_at[session].setdefault(folder, self.now)
+            self._ev_maps(session, agent or "main")[0].setdefault(folder, self.now)
         return a
 
-    def append_record(self, session: str, record: dict) -> None:
-        """Append one record, timestamped by the fake clock, to the session's transcript."""
-        record = {"timestamp": datetime.fromtimestamp(self.now, UTC).isoformat(), "sessionId": session, **record}
-        t = self.transcript(session)
+    def append_record(self, session: str, record: dict, agent: str = "main") -> None:
+        """Append one record, timestamped by the fake clock, to the transcript of ``session``
+        (or of its subagent ``agent``, started with the task the parent gave it)."""
+        stamp = {"timestamp": datetime.fromtimestamp(self.now, UTC).isoformat(), "sessionId": session}
+        t = self.transcript(session, agent)
+        if agent != "main" and not t.exists():
+            t.parent.mkdir(parents=True, exist_ok=True)
+            t.write_text(json.dumps({**stamp, "type": "user", "message": {"content": "do the task"}}) + "\n")
         with t.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+            f.write(json.dumps({**stamp, **record}) + "\n")
         os.utime(t, (self.now, self.now))  # live sessions look live to deferral (§3 "Deferral (F)")
 
-    def bash_record(self, session: str, command: str) -> None:
-        """Record a Bash tool call in the session's transcript."""
+    def bash_record(self, session: str, command: str, agent: str = "main") -> None:
+        """Record a Bash tool call in the transcript of ``session`` (or its subagent ``agent``)."""
         self.append_record(session, {
             "type": "assistant",
             "cwd": str(self.root),
             "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Bash", "input": {"command": command}},
             ]},
-        })
+        }, agent)
 
-    def tool_write_record(self, session: str, path: Path) -> None:
-        """Record a Write tool call on ``path`` in the session's transcript (file-level evidence)."""
-        self.note_file_evidence(session, str(path.parent), path.name)
+    def tool_write_record(self, session: str, path: Path, agent: str = "main") -> None:
+        """Record a Write tool call on ``path`` in the transcript of ``session`` (or its
+        subagent ``agent``): file-level evidence."""
+        self.note_file_evidence(session, str(path.parent), path.name, agent)
         self.append_record(session, {
             "type": "assistant",
             "cwd": str(self.root),
             "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Write", "input": {"file_path": str(path), "content": "x"}},
             ]},
-        })
+        }, agent)
+
+    def key(self, session: str, agent: str) -> str:
+        """The key of a (session, agent) in the log, G5 and G10: the session, or ``session/agent``."""
+        return session if agent == "main" else f"{session}/{agent}"
+
+    def check_keys(self) -> list[str]:
+        """Every session's key and every subagent's, in a fixed order."""
+        return [self.key(s, a) for s in self.session_ids for a in ["main", *self.agents[s]]]
 
     def note_judged(self, session: str, agent: str, folder: str, name: str, h: str, no_excerpt: bool) -> None:
         """Called by drivers (or a scripted runner) each time a version is judged."""
@@ -411,10 +443,14 @@ def ev_ledger_loss(world: World, rng: random.Random) -> None:
 
 
 def ev_write_bash(world: World, rng: random.Random) -> None:
-    """A session writes a memory file through Bash, in one of three forms the matcher reads
-    differently: an absolute path (file-level), ``cd`` then a bare name (folder-level, plus
-    file-level in the home folder), or ``python -c`` (folder-level only)."""
-    session = rng.choice(world.session_ids)
+    """A session writes a memory file through Bash (``bash_write``)."""
+    bash_write(world, rng, rng.choice(world.session_ids), "main")
+
+
+def bash_write(world: World, rng: random.Random, session: str, agent: str) -> None:
+    """``session``'s ``agent`` writes a memory file through Bash, in one of three forms the
+    matcher reads differently: an absolute path (file-level), ``cd`` then a bare name
+    (folder-level, plus file-level in the home folder), or ``python -c`` (folder-level only)."""
     folder = world.home(session) if rng.random() < 0.8 else rng.choice(world.folders())
     name = rng.choice(FILE_NAMES)
     path = Path(folder) / name
@@ -424,24 +460,82 @@ def ev_write_bash(world: World, rng: random.Random) -> None:
         """Append the command's record and note the evidence it gives."""
         if form == "abs":
             cmd = f"echo x >> {path}"
-            world.note_file_evidence(session, folder, name)
+            world.note_file_evidence(session, folder, name, agent)
         elif form == "cd":
             cmd = f"cd {folder} && echo x >> {name}"
-            world.touch_folder(session, folder, record=False)
+            world.touch_folder(session, folder, record=False, agent=agent)
             # The matcher does not follow ``cd`` (decision G7, 2027-01-02): the bare name is
             # a file-level hit in the *home* folder whenever a file of that name exists
             # there (§3 matcher rule 4), whichever folder the command went into.
             home = world.home(session)
             if folder == home or (Path(home) / name).is_file():
-                world.note_file_evidence(session, home, name)
+                world.note_file_evidence(session, home, name, agent)
         else:
             cmd = f"python3 -c \"open('{path}','a').write('x')\""
-            world.touch_folder(session, folder, record=False)
-        world.bash_record(session, cmd)
+            world.touch_folder(session, folder, record=False, agent=agent)
+        world.bash_record(session, cmd, agent)
 
     gap = record_gap(rng)
-    with_gap(world, gap, record, lambda: world.write(folder, name, session, "main", "bash"))
-    world.events.append(f"write_bash/{form} {session} {world.short(folder)}/{name} v{world.counter} gap={gap:+.1f}")
+    with_gap(world, gap, record, lambda: world.write(folder, name, session, agent, "bash"))
+    world.events.append(f"write_bash/{form} {world.key(session, agent)} {world.short(folder)}/{name} "
+                        f"v{world.counter} gap={gap:+.1f}")
+
+
+def pick_agent(world: World, rng: random.Random, session: str) -> str:
+    """One of ``session``'s subagents, or (sometimes, or if it has none) a new one."""
+    if world.agents[session] and rng.random() < 0.7:
+        return rng.choice(world.agents[session])
+    agent = f"x{sum(len(a) for a in world.agents.values())}{session}"
+    world.agents[session].append(agent)
+    return agent
+
+
+def ev_subagent_write_tool(world: World, rng: random.Random) -> None:
+    """A subagent writes a memory file with the Write tool, usually in its session's home folder."""
+    session = rng.choice(world.session_ids)
+    agent = pick_agent(world, rng, session)
+    folder = world.home(session) if rng.random() < 0.8 else rng.choice(world.folders())
+    name = rng.choice(FILE_NAMES)
+    gap = record_gap(rng)
+    with_gap(world, gap, lambda: world.tool_write_record(session, Path(folder) / name, agent),
+             lambda: world.write(folder, name, session, agent, "tool"))
+    world.events.append(f"write_tool {world.key(session, agent)} {world.short(folder)}/{name} "
+                        f"v{world.counter} gap={gap:+.1f}")
+
+
+def ev_subagent_write_bash(world: World, rng: random.Random) -> None:
+    """A subagent writes a memory file through Bash (``bash_write``)."""
+    session = rng.choice(world.session_ids)
+    bash_write(world, rng, session, pick_agent(world, rng, session))
+
+
+def do_subagent_stop(world: World, session: str, agent: str, on: bool) -> None:
+    """Run one SubagentStop of ``session``'s ``agent`` with CC_MEMORY_CHECK_SUBAGENTS on or off.
+
+    Whatever the flag, the stop hands the subagent's evidence to the parent (§4), so from
+    now on the parent has touched every folder the subagent touched (G7).
+    """
+    world.sub_stops[(session, agent)].append((world.now, on))
+    for folder in world.sub_touched_at[(session, agent)]:
+        world.touched_at[session].setdefault(folder, world.now)
+    world.events.append(f"subagent_stop_{'on' if on else 'off'} {world.key(session, agent)}")
+    handler = getattr(world.driver, "subagent_stop", None)
+    if handler is not None:
+        handler(world, session, agent, on)
+
+
+def _subagent_stop_event(on: bool) -> Callable[[World, random.Random], None]:
+    """A SubagentStop of a random subagent, with the flag ``on`` or off (no-op with none)."""
+
+    def run(world: World, rng: random.Random) -> None:
+        pairs = [(s, a) for s in world.session_ids for a in world.agents[s]]
+        if not pairs:
+            world.events.append(f"subagent_stop_{'on' if on else 'off'} (none)")
+            return
+        do_subagent_stop(world, *rng.choice(pairs), on)
+
+    run.__doc__ = f"A SubagentStop with the flag {'on' if on else 'off'}."
+    return run
 
 
 def ev_rename(world: World, rng: random.Random) -> None:
@@ -541,6 +635,10 @@ EVENT_KINDS: dict[str, Callable[[World, random.Random], None]] = {
     "prompt_human": _prompt_event("human"),
     "prompt_coordinator": _prompt_event("coordinator"),
     "notification": ev_notification,
+    "subagent_write_tool": ev_subagent_write_tool,
+    "subagent_write_bash": ev_subagent_write_bash,
+    "subagent_stop_on": _subagent_stop_event(True),
+    "subagent_stop_off": _subagent_stop_event(False),
 }
 
 
@@ -701,9 +799,11 @@ def inv_i1_prime(o: Observed) -> list[str]:
     must be ``judged``, first sight and lost ledgers included (a ``baseline`` is allowed
     only for versions older than every session, which no session wrote).
 
-    Checked after every Stop (synchronous drivers) and at quiescence. Later PRs widen it:
-    ``fails ≥ 1``, live deferrals, the HAIKU_FLOOR budget condition, and the ``exempt``
-    allowance.
+    A version a subagent wrote is owed once that subagent has stopped and its parent has
+    stopped after that (§4: the parent audits what the subagent left). With the flag off,
+    it may be ``exempt`` instead (``exempt_allowed``).
+
+    Checked after every Stop (synchronous drivers) and at quiescence.
     """
     out = []
     for (folder, name), cur in sorted(o.world.current.items()):
@@ -714,15 +814,49 @@ def inv_i1_prime(o: Observed) -> list[str]:
             continue
         # A lost ledger forgets every verdict; the writer's next Stop restores it.
         since = max([a.at] + o.world.ledger_losses.get(folder, []))
-        if not any(t > since for t in o.world.stops[a.writer_session]):
+        stops = o.world.stops[a.writer_session]
+        if a.writer_agent not in (None, "main"):
+            subs = [t for t, _ in o.world.sub_stops[(a.writer_session, a.writer_agent)] if t > a.at]
+            if not any(t > since and any(t2 > t for t2 in stops) for t in subs):
+                continue
+        elif not any(t > since for t in stops):
             continue
         ledger = o.ledgers.get(folder)
         e = ledger.files.get(name) if ledger else None
+        if e is not None and e.exempt is not None and e.exempt.hash == cur and (e.judged is None or e.judged.hash != cur):
+            why = exempt_allowed(o.world, folder, name, a)
+            if why:
+                out.append(f"I1′ {o.world.short(folder)}/{name} {hash8(cur)} exempt, not allowed: {why}")
+            continue
         if e is None or e.judged is None or e.judged.hash != cur:
             got = None if e is None or e.judged is None else hash8(e.judged.hash)
             out.append(f"I1′ {o.world.short(folder)}/{name} {hash8(cur)} written by {a.writer_session} "
                        f"(later stopped) is not judged; judged={got}")
     return out
+
+
+def exempt_allowed(world: World, folder: str, name: str, a: Authorship) -> str | None:
+    """Why version ``a`` of ``folder/name`` may not be ``exempt`` (§4, flag off), or None if it may.
+
+    It may when a subagent wrote it, a SubagentStop of that subagent with the flag off
+    came after, the subagent's transcript names the file, and the parent session did not
+    itself write the file since its last audit before ``a``: an exemption must never
+    settle content the parent wrote unaudited. (Ground truth: the world's record of
+    writes, not the evidence the hook reads, so the hook may be stricter.)
+    """
+    s, agent = a.writer_session, a.writer_agent
+    if s is None or agent in (None, "main"):
+        return "not written by a subagent"
+    if not any(t >= a.at and not on for t, on in world.sub_stops[(s, agent)]):
+        return "no SubagentStop with the flag off after the write"
+    if name not in world.sub_evidence[(s, agent)].get(folder, TouchedFolder()).file_ev:
+        return "the subagent's transcript never names the file"
+    last_audit = max((j.at for j in world.judgments if (j.folder, j.name) == (folder, name) and j.at < a.at),
+                     default=-float("inf"))
+    for w in world.history[(folder, name)]:
+        if w.writer_session == s and w.writer_agent == "main" and last_audit < w.at <= a.at:
+            return f"the parent wrote the file at {w.at - START_WALL:.1f} after its last audit"
+    return None
 
 
 def inv_i2(o: Observed) -> list[str]:
@@ -731,6 +865,8 @@ def inv_i2(o: Observed) -> list[str]:
     version was judged again later (a revert re-audit superseded it). Two accepted losses
     (PR 4): a finding issued by a check SIGKILLed before it wrote the reason (spec §5,
     hole 2), and a stored index finding dropped because the index check no longer raises it.
+    A third (PR 5): the folder's ledger was lost after the finding was computed, and a
+    SubagentStop with the flag off then exempted the version instead of re-auditing it.
     """
     out = []
     for c in o.world.computed:
@@ -746,6 +882,9 @@ def inv_i2(o: Observed) -> list[str]:
         ledger = o.ledgers.get(c.folder)
         e = ledger.files.get(c.name) if ledger else None
         if e and any(f.key == c.key and f.delivery in ("pending", "unresolved") for f in e.findings):
+            continue
+        if (e and e.exempt is not None and e.exempt.hash == c.hash
+                and any(t >= c.at for t in o.world.ledger_losses.get(c.folder, []))):
             continue
         if any(j.folder == c.folder and j.name == c.name and j.hash == c.hash
                and (i > c.seq if c.seq >= 0 else j.at > c.at)
@@ -792,7 +931,8 @@ def inv_g7(o: Observed) -> list[str]:
     """G7: no audit (an owed item) in a folder the session had neither written nor touched."""
     out = []
     for j in o.world.judgments:
-        since = o.world.touched_at[j.session].get(j.folder)
+        touched = o.world._ev_maps(j.session, j.agent)[0]
+        since = touched.get(j.folder)
         if since is None or since > j.at:
             out.append(f"G7 {j.session} judged {o.world.short(j.folder)}/{j.name} {hash8(j.hash)} "
                        f"in a folder it never touched")
@@ -805,7 +945,8 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
 
     Independent of ``decide``: a finding is deliverable iff it is ``pending`` (or
     ``unresolved`` while ``wakes`` is below ``MAX_ROUNDS``, Task 4.3), owned by this
-    (session, agent), and about the version now on disk; stale iff it is about a
+    (session, agent) or, for the session's main agent, by one of its subagents (§4
+    hand-off), and about the version now on disk; stale iff it is about a
     version no longer on disk while the file still exists, except a shown (``issued``)
     finding on the judged version, kept as PREVIOUS FINDINGS until a new verdict
     replaces it (PR 4 review S2).
@@ -820,7 +961,7 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
                 if f.hash != cur:
                     if not (f.delivery == "issued" and e.judged is not None and f.hash == e.judged.hash):
                         want_stale.add((v.folder, name, f.key))
-                elif (f.owner_session, f.owner_agent) != (session, agent):
+                elif f.owner_session != session or (f.owner_agent != agent and agent != "main"):
                     continue
                 elif f.delivery == "pending" or (f.delivery == "unresolved" and wakes < memory_check.MAX_ROUNDS):
                     want_deliver.add((v.folder, name, f.key))
@@ -887,14 +1028,14 @@ def inv_g5(o: Observed) -> list[str]:
     return out
 
 
-FINAL_OUTCOMES = ("clean", "left:", "issues:", "cap:", "delivered:none", "no time")
+FINAL_OUTCOMES = ("clean", "left:", "issues:", "cap:", "delivered:none", "no time", "subagent writes not checked:")
 
 
 def inv_g10(o: Observed) -> list[str]:
     """G10: every check that starts logs one outcome, unless killed; every check that
     returns does so within the hook timeout (by the fake monotonic clock)."""
     out = []
-    for session in o.world.session_ids:
+    for session in o.world.check_keys():
         lines = [x for s, x in o.world.session_log if s == session]
         starts = lines.count("start")
         final = sum(x.startswith(FINAL_OUTCOMES) for x in lines)
@@ -1059,7 +1200,8 @@ class HookDriver:
         log_file = world.state_dir / "memory_check.log"
         lines = log_file.read_text().splitlines() if log_file.exists() else []
         world.log_lines[:] = [ln.split("\t", 3)[3] for ln in lines]
-        world.session_log[:] = [(ln.split("\t", 3)[1], ln.split("\t", 3)[3]) for ln in lines]
+        cols = [ln.split("\t", 3) for ln in lines]
+        world.session_log[:] = [(world.key(c[1], c[2]), c[3]) for c in cols]
         self.trace, self.log_seen = list(world.events), list(world.log_lines)
 
     # -- the system under test --
@@ -1090,13 +1232,16 @@ class HookDriver:
             self.states[w.name] = ctx.state
         # deliver has no checkpoint before it takes the wake, so no event (no prompt) can
         # land in between: this is the prompt count when the wake is taken.
-        prompts = self.world.resets[ctx.session_id] if self.world is not None else 0
+        # A subagent's wakes never reset (§4): all count against one round, round 0.
+        sub = ctx.agent_id is not None
+        prompts = self.world.resets[ctx.session_id] if self.world is not None and not sub else 0
         code = self._real["deliver"](ctx, candidates)
         st = ctx.state
         if st.reason_written and self.world is not None:
+            k = self.world.key(ctx.session_id, ctx.agent_id or "main")
             self.world.delivered += [key for _, _, key in st.issued]
-            self.world.wakeups.append((ctx.session_id, st.wake_resets))
-            self.world.wakeups_by_prompt.append((ctx.session_id, prompts))
+            self.world.wakeups.append((k, 0 if sub else st.wake_resets))
+            self.world.wakeups_by_prompt.append((k, prompts))
         return code
 
     def _retest(self, f: StoredFinding, path: Path) -> bool:
@@ -1133,19 +1278,30 @@ class HookDriver:
 
     def stop(self, world: World, session: str) -> None:
         """Start a Stop of ``session`` as a worker and run it a few checkpoints (maybe to the end)."""
+        self._start(world, session, "main", self.env)
+
+    def subagent_stop(self, world: World, session: str, agent: str, on: bool) -> None:
+        """Start a SubagentStop of ``session``'s ``agent``, CC_MEMORY_CHECK_SUBAGENTS on or off."""
+        self._start(world, session, agent, {**self.env, "CC_MEMORY_CHECK_SUBAGENTS": "1" if on else "0"})
+
+    def _start(self, world: World, session: str, agent: str, env: dict[str, str]) -> None:
+        """Start one check as a worker and run it a few checkpoints (maybe to the end)."""
         assert self.sched is not None
         self.n += 1
-        name = f"{session}#{self.n}"
+        key = world.key(session, agent)
+        name = f"{key}#{self.n}"
         hook_input = {"session_id": session, "transcript_path": str(world.transcript(session)),
                       "hook_event_name": "Stop", "cwd": str(world.root)}
+        if agent != "main":
+            hook_input |= {"hook_event_name": "SubagentStop", "agent_id": agent, "agent_type": "general-purpose"}
         rt = self.sched.runtime(name)
         now = world.now
 
         def run() -> int:
             started = rt.mono()
-            code = memory_check.main(io.StringIO(json.dumps(hook_input)), io.StringIO(), self.env, now,
+            code = memory_check.main(io.StringIO(json.dumps(hook_input)), io.StringIO(), env, now,
                                      self.runner, stderr=io.StringIO(), rt=rt)
-            world.durations.append((session, rt.mono() - started))
+            world.durations.append((key, rt.mono() - started))
             return code
 
         self.sched.spawn(name, run)
@@ -1212,9 +1368,16 @@ class HookDriver:
         world.events.append(f"{kind} {name} -> {self.sched.step(name)}")
 
     def quiesce(self, world: World, rng: random.Random) -> None:
-        """Finish every worker, then Stop every session in rounds until nothing is audited."""
+        """Finish every worker; stop every subagent once (the flag on or off at random, so
+        its evidence reaches its parent), then Stop every session in rounds until nothing
+        is audited."""
         assert self.sched is not None
         self.sched.run_all()
+        for session in world.session_ids:
+            for agent in world.agents[session]:
+                world.tick(rng)
+                do_subagent_stop(world, session, agent, rng.random() < 0.5)
+                self.sched.run_all()
         for _ in range(self.QUIESCE_ROUNDS):
             before = (self.calls, len(world.judgments))
             for session in world.session_ids:
