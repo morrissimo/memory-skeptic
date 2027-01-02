@@ -1,8 +1,20 @@
 """Ledger engine, PR 5: subagents (spec §4 Design; §8 cases 20–22)."""
 
 import hashlib
+import json
 
-from ledger_helpers import EngineWorld, ew  # noqa: F401 - fixture
+import memory_check
+from ledger_helpers import ew  # noqa: F401 - fixture
+from ledger_sched import Scheduler
+from memory_check import (
+    CLAIM_POLL,
+    MAX_FINDINGS,
+    MAX_ROUNDS,
+    SUBAGENT_POLL_MAX,
+    SUBAGENT_PREFIX,
+    subagents_enabled,
+)
+from test_ledger_audit import foreign_claim
 
 
 def sha(p) -> str:
@@ -52,3 +64,154 @@ def test_typed_agent_missing_transcript_logs_as_before(ew):
     ew.start("s1")
     r = ew.sub_stop("s1", "ghost")
     assert r.code == 0 and ew.log()[-1] == "transcript missing" and ew.session("s1") is None
+
+
+# ---- Task 5.2: subagent on: audit, block, hand-off, duplicate stops ----
+
+
+def block(r) -> str:
+    """The reason of a SubagentStop's JSON block (asserts there is one)."""
+    out = json.loads(r.out)
+    assert out["decision"] == "block" and r.code == 0
+    return out["reason"]
+
+
+def test_subagent_on_blocks_with_findings(ew):  # §8 case 21
+    ew.runner.issue("a.md")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    r = ew.sub_stop("s1", "ag1")
+    reason = block(r)
+    assert "said once" in reason and SUBAGENT_PREFIX not in reason
+    [f] = ew.entry("a.md").findings
+    assert (f.owner_session, f.owner_agent, f.delivery) == ("s1", "ag1", "issued")
+    assert ew.entry("a.md").judged and not ew.entry("a.md").judged.no_excerpt
+    assert ew.session("s1", "ag1").wakes == 1
+    # The parent neither re-audits nor re-delivers.
+    assert ew.stop("s1").code == 0 and ew.runner.calls == 1
+
+
+def test_subagent_audits_only_files_it_named(ew):
+    ew.start("s1")
+    ew.write_tool("s1", "b.md")  # the parent's write, not yet audited
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    ew.sub_bash("s1", "ag1", f"python3 -c \"open('{ew.mem}/c.md','a').write('x')\"", write="c.md")  # folder-level only
+    ew.sub_stop("s1", "ag1")
+    assert [len(ew.runner.prompts_by_file(n)) for n in ("a.md", "b.md", "c.md")] == [1, 0, 0]
+    assert not any(line.startswith("unclaimed:") for line in ew.log())
+    ew.stop("s1")
+    assert all(ew.entry(n).judged for n in ("a.md", "b.md", "c.md"))
+    assert [len(ew.runner.prompts_by_file(n)) for n in ("a.md", "b.md", "c.md")] == [1, 1, 1]
+
+
+def test_handoff_of_owed_file_parent_audits_with_subagent_excerpt(ew):
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    ew.runner.fail_always()
+    assert ew.sub_stop("s1", "ag1").out == ""
+    ew.runner.exc = None
+    ew.runner.issue("a.md")
+    r = ew.stop("s1")
+    assert r.code == 2 and f"- {SUBAGENT_PREFIX}{ew.path('a.md')} [overclaim]" in r.err
+    # The excerpt is the subagent's conversation, not the parent's.
+    assert "USER: do the task" in ew.runner.prompts[-1] and "hi again" not in ew.runner.prompts[-1]
+    assert not ew.entry("a.md").judged.no_excerpt
+
+
+def test_handoff_of_pending_findings(ew):
+    for i in range(MAX_FINDINGS + 1):
+        ew.runner.issue("a.md", problem=f"problem {i}")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    reason = block(ew.sub_stop("s1", "ag1"))
+    assert "1 more not shown" in reason
+    r = ew.stop("s1")
+    assert r.code == 2 and f"{SUBAGENT_PREFIX}" in r.err and "problem" in r.err
+    assert all(f.delivery == "issued" for f in ew.entry("a.md").findings)
+
+
+def test_handoff_of_cap_unresolved(ew):
+    ew.start("s1")
+    for i in range(MAX_ROUNDS):
+        ew.runner.issue(f"f{i}.md")
+        ew.sub_write_tool("s1", "ag1", f"f{i}.md")
+        block(ew.sub_stop("s1", "ag1"))
+    ew.runner.issue("f9.md")
+    ew.sub_write_tool("s1", "ag1", "f9.md")
+    r = ew.sub_stop("s1", "ag1")
+    assert r.out == "" and ew.log()[-1] == "cap:1 stored"
+    [f] = ew.entry("f9.md").findings
+    assert f.delivery == "unresolved"
+    r = ew.stop("s1")
+    assert r.code == 2 and SUBAGENT_PREFIX in r.err and str(ew.path("f9.md")) in r.err
+    assert ew.entry("f9.md").findings[0].delivery == "issued"
+
+
+def test_duplicate_subagent_stop_overlapping_haiku_no_second_block(ew):  # §4 "Duplicate SubagentStop"
+    ew.runner.issue("a.md")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        sched.spawn("first", lambda: ew.sub_stop("s1", "ag1", rt=sched.runtime("first")))
+        while sched.step("first") != "runner":
+            pass
+        second = sched.spawn("second", lambda: ew.sub_stop("s1", "ag1", rt=sched.runtime("second")))
+        while second.runnable:
+            sched.step("second")
+        assert second.result.out == "" and second.result.code == 0
+        sched.run_all()
+        first = sched.workers["first"]
+    assert "said once" in block(first.result) and ew.runner.calls == 1
+
+
+def test_subagent_stop_never_polls_beyond_bound(ew):
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    foreign_claim(ew, "a.md")
+    before = ew.clock.slept
+    r = ew.sub_stop("s1", "ag1")
+    assert r.out == "" and ew.clock.slept - before <= SUBAGENT_POLL_MAX + CLAIM_POLL
+    assert ew.runner.calls == 0 and ew.log()[-1] == "left:1"
+
+
+def test_killed_first_subagent_stop_parent_delivers_pending(ew, monkeypatch):
+    ew.runner.issue("a.md")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    real = memory_check._checkpoint
+
+    def die(name):
+        real(name)
+        if name == "committed":
+            raise KeyboardInterrupt  # stands in for SIGKILL: nothing after this runs
+
+    monkeypatch.setattr(memory_check, "_checkpoint", die)
+    try:
+        ew.sub_stop("s1", "ag1")
+    except KeyboardInterrupt:
+        pass
+    monkeypatch.setattr(memory_check, "_checkpoint", real)
+    [f] = ew.entry("a.md").findings
+    assert f.delivery == "pending" and f.owner_agent == "ag1"
+    r = ew.stop("s1")
+    assert r.code == 2 and SUBAGENT_PREFIX in r.err and ew.runner.calls == 1
+
+
+def test_subagent_wakes_never_reset(ew):
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    ew.sub_append("s1", "ag1", {"type": "user", "message": {"content": "more"}, "origin": {"kind": "human"}})
+    ew.runner.issue("a.md")
+    block(ew.sub_stop("s1", "ag1"))
+    ew.sub_append("s1", "ag1", {"type": "user", "message": {"content": "more"}, "origin": {"kind": "human"}})
+    ew.runner.issue("b.md")
+    ew.sub_write_tool("s1", "ag1", "b.md")
+    block(ew.sub_stop("s1", "ag1"))
+    assert ew.session("s1", "ag1").wakes == 2
+
+
+def test_flag_parsing():
+    assert subagents_enabled({}) and subagents_enabled({"CC_MEMORY_CHECK_SUBAGENTS": "1"})
+    for off in ("0", "false", "FALSE", " False "):
+        assert not subagents_enabled({"CC_MEMORY_CHECK_SUBAGENTS": off})

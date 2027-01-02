@@ -831,6 +831,8 @@ def format_reason(
 
 # Labels on a wake-up from the ledger engine (Task 4.3; wording for approval).
 REDELIVERED_PREFIX = "(raised earlier, not shown until now) "
+# On a parent's wake-up, a finding about a subagent's write (§4 "Hand-off"). [Wording for approval.]
+SUBAGENT_PREFIX = "(written by a subagent) "
 LAST_ROUND_LINE = (
     "This is the last automatic round. Further findings will be stored and shown after {user_name}'s next message."
 )
@@ -863,8 +865,10 @@ def format_wake(
             shown.append((f, body))
     lines = format_reason([b for _, b in shown], wake_no, is_subagent, name, omitted).split("\n")
     for i, (f, _) in enumerate(shown):
-        if f.raised_at < check_started:
-            lines[2 + i] = "- " + REDELIVERED_PREFIX + lines[2 + i][2:]
+        labels = REDELIVERED_PREFIX if f.raised_at < check_started else ""
+        if not is_subagent and (f.via_subagent is not None or f.owner_agent != "main"):
+            labels += SUBAGENT_PREFIX  # a subagent's write, or a subagent's finding handed on (§4)
+        lines[2 + i] = "- " + labels + lines[2 + i][2:]
     if wake_no >= MAX_ROUNDS:
         lines.insert(len(lines) - 1, _with_name(LAST_ROUND_LINE, name))
     return "\n".join(lines)
@@ -1801,6 +1805,18 @@ def decide(inp: DecideInput) -> Decision:
     return d
 
 
+def delivers_for(f: StoredFinding, session: str, agent: str) -> bool:
+    """Whether a check of (``session``, ``agent``) may deliver ``f``.
+
+    Its owner may; so may the main session for any of its subagents' findings (§4
+    "Hand-off"): whatever a subagent leaves undelivered (findings past ``MAX_FINDINGS``,
+    ``unresolved`` ones at its cap, ``pending`` ones after a kill) the parent's next Stop
+    delivers, labelled ``SUBAGENT_PREFIX``. Delivery is compare-and-set, so a finding
+    both could deliver is still shown once.
+    """
+    return f.owner_session == session and (f.owner_agent == agent or agent == "main")
+
+
 def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEntry, disk_hash: str, d: Decision) -> None:
     """Add ``entry``'s deliverable and stale findings to ``d``.
 
@@ -1822,7 +1838,7 @@ def _findings_to_act_on(inp: DecideInput, folder: str, name: str, entry: FileEnt
             if f.delivery == "issued" and f.hash == judged_hash:
                 continue
             d.stale_findings.append((folder, name, f.key))
-        elif (f.owner_session, f.owner_agent) != (inp.session, inp.agent):
+        elif not delivers_for(f, inp.session, inp.agent):
             continue
         elif f.delivery == "pending" or (f.delivery == "unresolved" and inp.wakes < MAX_ROUNDS):
             d.deliverable.append((folder, name, f.key))
@@ -2834,6 +2850,8 @@ CLEANUP_LOCK_WAIT = 1.0
 SCAN_BUDGET_SHARE = 0.5
 # Step 5: how often a check looks again at a file another process has claimed.
 CLAIM_POLL = 1.0
+# Step 5 for a SubagentStop: how long it polls others' claims before handing the file on.
+SUBAGENT_POLL_MAX = 5.0
 # Step 4c: how many times one check re-claims a file that changed while it was audited.
 MAX_RECLAIMS = 2
 # Step 4a: a check stops calling the runner after this many failed calls in a row.
@@ -3658,9 +3676,14 @@ def audit_batches(
     waiting = list(poll)
     reclaims: dict[tuple[str, str], int] = {}
     failed_in_a_row = 0
+    poll_end: float | None = None
     while failed_in_a_row < MAX_FAILED_CALLS:
         if not queue:
-            if not waiting or not _floor_holds(ctx):
+            if poll_end is None:
+                # A SubagentStop is synchronous: it polls briefly, then leaves the file to
+                # the parent (§4 "Hand-off"); an async Stop polls while its budget lasts.
+                poll_end = ctx.rt.mono() + (SUBAGENT_POLL_MAX if ctx.agent_id is not None else math.inf)
+            if not waiting or not _floor_holds(ctx) or ctx.rt.mono() >= poll_end:
                 break
             got = _claim_waiting(ctx, waiting, out)
             if got:
@@ -3822,6 +3845,9 @@ def _audit_batch(
             _record_failure(ctx, (it.folder, it.name), disk, line)
         return False
     assigned = _match_findings(haiku, paths)
+    # The parent auditing with a subagent's conversation: the subagent wrote it (§4 "Hand-off").
+    ex = shown[0][0].excerpt
+    via = ex.agent if ctx.agent_id is None and ex is not None and ex.agent not in ("main", "untyped") else None
     by_folder: dict[str, list[_Row]] = {}
     for path, (it, disk, text, cut) in zip(paths, shown):
         raw = [("index", f) for f in index_findings([path])]
@@ -3841,6 +3867,8 @@ def _audit_batch(
             }, read_at)
             if big is not None:
                 sfs.insert(len(raw), big)
+        for f in sfs:
+            f.via_subagent = via
         by_folder.setdefault(it.folder, []).append((it, disk, cut, sfs))
     for folder, frows in by_folder.items():
         _commit_rows(ctx, folder, frows, read_at, no_excerpt, queue, reclaims, out)
@@ -4068,7 +4096,7 @@ def _delivery_rows(
             f = next((x for x in e.findings if x.key == key), None) if e is not None else None
             if f is None or f.delivery not in ("pending", "unresolved"):
                 continue
-            if (f.owner_session, f.owner_agent) != (ctx.session_id, agent):
+            if not delivers_for(f, ctx.session_id, agent):
                 continue
             path = Path(folder) / name
             if name not in hashes:
