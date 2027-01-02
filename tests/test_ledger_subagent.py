@@ -331,3 +331,51 @@ def test_subagent_block_is_flushed_before_the_check_ends(ew, monkeypatch):  # ve
     monkeypatch.setattr(memory_check, "_checkpoint", at)
     ew.sub_stop("s1", "ag1", out=out)
     assert seen and seen[0] and '"decision": "block"' in seen[0][-1]
+
+
+def test_subagent_check_skips_the_stat_pass(ew):  # judgement call 3; verifier F6 (SUB-stat)
+    ew.start("s1")
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")  # the home folder has a ledger now
+    ew.unseen_write(None, "z.md")  # a change nobody's transcript names
+    other = ew.projects / "other" / "memory"
+    other.mkdir(parents=True)
+    ew.sub_write_tool("s1", "ag1", "b.md", folder=other)
+    ew.sub_stop("s1", "ag1")
+    assert not any(line.startswith("unclaimed:") for line in ew.log())
+    assert ew.entry("z.md") is None
+
+
+def test_capped_subagent_gets_no_sixth_wake_from_a_prompt_during_haiku(ew):  # §4; verifier F6 (SUB-late)
+    ew.start("s1")
+    memory_check.update_session(ew.state, "s1", "ag1", lambda r: setattr(r, "wakes", MAX_ROUNDS), ew.rt)
+    ew.runner.issue("a.md")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    prompt = {"type": "user", "message": {"content": "more"}, "origin": {"kind": "human"}}
+    with Scheduler(0, ew.clock) as sched:
+        ew.runner.on_call(lambda: memory_check._checkpoint("runner"))
+        a = sched.spawn("A", lambda: ew.sub_stop("s1", "ag1", rt=sched.runtime("A")))
+        while sched.step("A") != "runner":
+            pass
+        ew.sub_append("s1", "ag1", prompt)  # a prompt-shaped record while A is in Haiku
+        sched.run_all()
+    ew.runner.hook = None
+    assert a.result.out == "" and ew.session("s1", "ag1").wakes == MAX_ROUNDS
+    assert [f.delivery for f in ew.entry("a.md").findings] == ["unresolved"]
+
+
+def _ev(ts: float) -> memory_check.Ev:
+    """One evidence record at ``ts``."""
+    return memory_check.Ev("/t.jsonl", ts)
+
+
+@pytest.mark.parametrize("kind", ["baseline", "exempt"])
+def test_exempt_eligibility_allows_write_lag_before_a_baseline_or_exemption(kind):  # call 5; F6 (EX-lag)
+    # Main evidence a minute before the record's mtime may be the write that produced it.
+    m = 10_000.0
+    rec = (memory_check.ExemptRec("h", m, 1, "ag0") if kind == "exempt" else memory_check.VersionRec("h", m, 1))
+    entry = memory_check.FileEntry(**{kind: rec})
+    eligible = memory_check.exempt_eligible
+    assert not eligible(entry, [_ev(m + 500)], [_ev(m - 60)], [])
+    assert not eligible(entry, [_ev(m + 500)], [], [_ev(m - 60)])
+    assert eligible(entry, [_ev(m + 500)], [_ev(m - memory_check.WRITE_LAG - 1)], [])
