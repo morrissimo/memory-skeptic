@@ -157,7 +157,8 @@ class World:
     # -- filled by the events and HookDriver for I2, G5 and G10 (PR 4) --
     # session -> wake-reset prompts in its transcript (the first "hello" included).
     resets: dict[str, int] = field(default_factory=lambda: defaultdict(int))
-    # Finding keys issued by a check that was then SIGKILLed before writing the reason (hole 2).
+    # Finding keys issued by a check that was then SIGKILLed before its wake-up could happen
+    # (hole 2): see ``HookDriver.event``.
     lost: list[str] = field(default_factory=list)
     # Finding keys dropped because the index check no longer raises them (§3 step 6).
     retest_dropped: list[str] = field(default_factory=list)
@@ -902,8 +903,8 @@ def inv_i2(o: Observed) -> list[str]:
     """I2 (delivery): every finding computed is delivered at most once, and one never
     delivered is stored ``pending``/``unresolved``, or its version is not current, or that
     version was judged again later (a revert re-audit superseded it). Two accepted losses
-    (PR 4): a finding issued by a check SIGKILLed before it wrote the reason (spec §5,
-    hole 2), and a stored index finding dropped because the index check no longer raises it.
+    (PR 4): a finding issued by a check SIGKILLed before its wake-up could happen (spec §5,
+    hole 2; ``World.lost``), and a stored index finding dropped because the index check no longer raises it.
     A third (PR 5): the folder's ledger was lost after the finding was computed, and a
     SubagentStop with the flag off then exempted the version instead of re-auditing it.
     """
@@ -1213,6 +1214,8 @@ class HookDriver:
         self.log_seen: list[str] = []
         # worker name -> its check's state, captured when it reaches delivery
         self.states: dict[str, memory_check.CheckState] = {}
+        # Workers whose ``deliver`` has returned (its exit code is decided).
+        self.delivered_workers: set[str] = set()
 
     # -- lifecycle --
 
@@ -1275,6 +1278,8 @@ class HookDriver:
         sub = ctx.agent_id is not None
         prompts = self.world.resets[ctx.session_id] if self.world is not None and not sub else 0
         code = self._real["deliver"](ctx, candidates)
+        if w is not None:
+            self.delivered_workers.add(w.name)
         st = ctx.state
         if st.reason_written and self.world is not None:
             k = self.world.key(ctx.session_id, ctx.agent_id or "main")
@@ -1379,7 +1384,13 @@ class HookDriver:
             self.sched.kill(name)
             world.sigkills[name.split("#")[0]] += 1
             st = self.states.get(name)
-            if st is not None and not st.reason_written:
+            # Hole 2: the findings are ``issued`` but never shown. That is a kill before the
+            # reason was written; or, for a main Stop only, a kill after writing it to
+            # stderr but before ``deliver`` returned: the process never exits 2, so Claude
+            # is not woken (verifier, seed 1433). A subagent's block is flushed to stdout
+            # before ``reason_written``, so that case stays counted as shown.
+            main_unwoken = "/" not in name.split("#")[0] and name not in self.delivered_workers
+            if st is not None and (not st.reason_written or main_unwoken):
                 world.lost += [key for _, _, key in st.issued]  # hole 2
             world.events.append(f"sigkill {name} at {at}")
             return
