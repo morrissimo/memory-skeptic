@@ -999,7 +999,7 @@ class WorldClock(FakeClock):
 
 
 class HookDriver:
-    """Drives the real hook: each Stop is ``memory_check.main()`` under the engine switch,
+    """Drives the real hook: each Stop is ``memory_check.main()``,
     run as a ``Scheduler`` worker, so Stops of one or two sessions interleave at checkpoints.
 
     A Stop runs a few checkpoints when it starts; later ``step``, ``runner_return`` and
@@ -1047,7 +1047,6 @@ class HookDriver:
         self.env = {
             "CC_MEMORY_CHECK_PROJECTS_ROOT": str(world.projects_root),
             "CC_MEMORY_CHECK_STATE_DIR": str(world.state_dir),
-            "CC_MEMORY_CHECK_ENGINE": "ledger",
             "HOME": str(world.root / "home"),
         }
 

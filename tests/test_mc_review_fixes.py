@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-import memory_check
 from memory_check import (
     FINDING_FIELD_MAX,
     FINDINGS_SCHEMA,
@@ -18,13 +17,10 @@ from memory_check import (
     SYSTEM_PROMPT,
     _record_lines,
     build_prompt,
-    conversation_text,
-    current_turn,
     index_findings,
     is_genuine_prompt,
     main,
     read_siblings,
-    scan_transcript,
 )
 
 CLEAN = '{"issues": []}'
@@ -152,42 +148,8 @@ def test_clean_haiku_but_unindexed_file_still_blocks(tmp_path: Path) -> None:
 # --- I2: only the tail of the transcript is parsed when nothing touched memory ---
 
 
-def test_scan_parses_only_current_turn_when_no_writes(tmp_path: Path, monkeypatch) -> None:
-    t = tmp_path / "t.jsonl"
-    old = [json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"old {i}"}]}}) for i in range(5000)]
-    tail = [
-        json.dumps({"type": "user", "uuid": "p9", "message": {"content": "latest"}}),
-        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "reply"}]}}),
-    ]
-    t.write_text("\n".join(old + tail) + "\n")
-    calls = {"n": 0}
-    real = memory_check._parse_line
-
-    def counting(line: bytes):
-        calls["n"] += 1
-        return real(line)
-
-    monkeypatch.setattr(memory_check, "_parse_line", counting)
-    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
-    assert (prompt_uuid, written, recent) == ("p9", [], [])
-    assert calls["n"] <= 3
 
 
-def test_scan_returns_writes_and_recent_context(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    t = tmp_path / "t.jsonl"
-    recs = [
-        {"type": "user", "uuid": "p0", "message": {"content": "earlier"}},
-        {"type": "user", "uuid": "p1", "message": {"content": "remember tabs"}},
-        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": str(m)}}]}},
-    ]
-    t.write_text("\n".join(json.dumps(r) for r in recs) + "\n{\"trunc")
-    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
-    assert prompt_uuid == "p1" and written == [m]
-    texts = json.dumps(recent)
-    assert "earlier" in texts and "remember tabs" in texts
-    assert recent[0]["uuid"] == "p0"  # chronological
 
 
 # --- I3: Stop-hook feedback is never a new prompt ---
@@ -219,6 +181,8 @@ def test_round_two_across_attachment_record(tmp_path: Path) -> None:
         f.write(json.dumps({"type": "user", "message": {"content": "Stop hook feedback:\nmemory check"}}) + "\n")
         # The asyncRewake wake-up, as Claude Code 2.1.339 records it.
         f.write(json.dumps({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>"}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": str(m)}}]}}) + "\n")
+    m.write_text("x2")  # each version is audited once: the Edit makes one more
     err = io.StringIO()
     main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=err)
     assert "round 2/5" in err.getvalue()
@@ -324,6 +288,7 @@ def test_rewake_user_records_do_not_reset_rounds(tmp_path: Path) -> None:
     codes = []
     for i in range(MAX_ROUNDS + 1):
         codes.append(main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=io.StringIO()))
+        m.write_text(f"x{i}")  # each version is audited once: the Edit below makes one more
         with t.open("a") as f:
             wake = {"type": "user", "uuid": f"w{i}", "origin": {"kind": "task-notification"}, "message": {"content": REWAKE_TEXT}}
             f.write(json.dumps(wake) + "\n")
@@ -409,21 +374,8 @@ def test_compact_summary_not_a_prompt() -> None:
     assert not is_genuine_prompt(compact_summary(text="<some-tag>other opening"))
 
 
-def test_current_turn_spans_compaction() -> None:
-    records = [_prompt("A"), _write("/x"), COMPACT_BOUNDARY, compact_summary(), _write("/y")]
-    assert current_turn(records) == ("A", records[1:])
 
 
-def test_scan_finds_pre_compaction_write(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    t = _transcript(tmp_path, [_prompt("p1", "PRE-COMPACTION-PROMPT"), _write(m), COMPACT_BOUNDARY, compact_summary(), _say()])
-    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
-    assert prompt_uuid == "p1" and written == [m]
-    text = conversation_text(recent, 30_000)
-    assert "USER: PRE-COMPACTION-PROMPT" in text
-    assert any(line.startswith("SUMMARY: This session") for line in text.splitlines())
-    assert "USER: This session" not in text
 
 
 def test_summary_line_is_labelled() -> None:
@@ -438,27 +390,8 @@ def test_summary_line_is_labelled() -> None:
     assert _record_lines(no_content) == []
 
 
-def test_between_turn_summary_stays_in_excerpt(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    t = _transcript(tmp_path, [_prompt("p1"), _say(), COMPACT_BOUNDARY, compact_summary(), _prompt("p2", "SECOND"), _write(m)])
-    prompt_uuid, written, recent = scan_transcript(t, tmp_path / "projects", 30_000)
-    assert prompt_uuid == "p2" and written == [m]
-    text = conversation_text(recent, 30_000)
-    assert 0 <= text.index("SUMMARY: This session") < text.index("USER: SECOND")
 
 
-def test_two_summaries_in_one_turn(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    recs = [
-        _prompt("p1"), _write(m),
-        COMPACT_BOUNDARY, compact_summary("cs1"), _say(),
-        COMPACT_BOUNDARY, compact_summary("cs2"), _say(),
-    ]
-    prompt_uuid, written, _ = scan_transcript(_transcript(tmp_path, recs), tmp_path / "projects", 30_000)
-    assert prompt_uuid == "p1" and written == [m]
-    assert current_turn(recs)[0] == "p1"
 
 
 def test_prompt_explains_summary_lines() -> None:
@@ -486,6 +419,8 @@ def test_main_checks_pre_compaction_write(tmp_path: Path) -> None:
     hin = json.dumps({"session_id": "s", "transcript_path": str(t), "hook_event_name": "Stop"})
     assert main(io.StringIO(hin), io.StringIO(), env, 0.0, runner, stderr=io.StringIO()) == 0
     assert len(prompts) == 1
+    assert "USER: PRE-COMPACTION-PROMPT" in prompts[0]
+    assert "\nSUMMARY: This session" in prompts[0] and "USER: This session" not in prompts[0]
     log = (tmp_path / "s" / "memory_check.log").read_text()
     assert [line.split("\t")[3] for line in log.splitlines()] == ["start", "clean"]
 
@@ -501,24 +436,14 @@ def test_rounds_survive_compaction(tmp_path: Path) -> None:
         wake = {"type": "user", "uuid": "w1", "origin": {"kind": "task-notification"}, "message": {"content": REWAKE_TEXT}}
         for rec in (wake, COMPACT_BOUNDARY, compact_summary(), _write(m, "Edit")):
             f.write(json.dumps(rec) + "\n")
+    m.write_text("x2")
     err = io.StringIO()
     main(io.StringIO(hin), io.StringIO(), env, 0.0, lambda p, c, *_: issue, stderr=err)
     assert "round 2/5" in err.getvalue()
 
 
-def test_between_turn_compaction_turn_unchanged(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    t = _transcript(tmp_path, [_prompt("p1"), _write(m), COMPACT_BOUNDARY, compact_summary(), _prompt("p2"), _say()])
-    assert scan_transcript(t, tmp_path / "projects", 30_000) == ("p2", [], [])
 
 
-def test_summary_with_no_earlier_prompt(tmp_path: Path) -> None:
-    m = mem_dir(tmp_path) / "m.md"
-    m.write_text("x")
-    t = _transcript(tmp_path, [compact_summary(), _write(m)])
-    prompt_uuid, written, _ = scan_transcript(t, tmp_path / "projects", 30_000)
-    assert (prompt_uuid, written) == (None, [m])
 
 
 def test_other_wake_up_shapes_not_prompts() -> None:

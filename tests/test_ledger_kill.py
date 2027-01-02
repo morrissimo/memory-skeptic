@@ -316,7 +316,7 @@ FAKE_REPLY = '{"issues":[{"file":"a.md","category":"overclaim","problem":"p"}]}'
 
 class HookWorld:
     """A project with a memory folder, a transcript in which s1 wrote a.md, a fake
-    ``claude`` on PATH that always reports one finding on a.md, and the engine switch."""
+    ``claude`` on PATH that always reports one finding on a.md."""
 
     def __init__(self, tmp: Path) -> None:
         """Lay it out under ``tmp``."""
@@ -350,7 +350,6 @@ class HookWorld:
             "HOME": str(tmp / "home"),
             "CC_MEMORY_CHECK_PROJECTS_ROOT": str(tmp / "projects"),
             "CC_MEMORY_CHECK_STATE_DIR": str(self.state),
-            "CC_MEMORY_CHECK_ENGINE": "ledger",
         }
         self.hook_input = {"session_id": "s1", "transcript_path": str(self.transcript),
                            "hook_event_name": "Stop", "cwd": str(self.proj)}

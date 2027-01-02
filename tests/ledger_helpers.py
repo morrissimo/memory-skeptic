@@ -317,7 +317,7 @@ class Result:
 
 
 class EngineWorld:
-    """A fake Claude Code layout for the whole hook under the engine switch (Task 3.6).
+    """A fake Claude Code layout for the whole hook (Task 3.6).
 
     ``root/projects/<proj>/memory`` is the memory folder (``mem``) and transcripts are
     ``root/projects/<proj>/<session>.jsonl``, as Claude Code lays them out, so the
@@ -328,7 +328,7 @@ class EngineWorld:
     """
 
     def __init__(self, root: Path, project: str = "proj") -> None:
-        """Lay out the folders, the env (with the engine switch) and the fakes."""
+        """Lay out the folders, the env and the fakes."""
         self.root = root.resolve()
         self.projects = self.root / "projects"
         self.proj_dir = self.projects / project
@@ -339,12 +339,11 @@ class EngineWorld:
         self.clock = FakeClock()
         self.rt = FakeRuntime(pid=4242, clock=self.clock)
         self.runner = ScriptedRunner()
-        self.env_without_switch = {
+        self.env = {
             "CC_MEMORY_CHECK_PROJECTS_ROOT": str(self.projects),
             "CC_MEMORY_CHECK_STATE_DIR": str(self.state),
             "HOME": str(self.root / "home"),
         }
-        self.env = {**self.env_without_switch, "CC_MEMORY_CHECK_ENGINE": "ledger"}
         self.counter = 0
         self.lock_count = 0
         index = "".join(f"- [{n}]({n}) — note\n" for n in INDEXED)

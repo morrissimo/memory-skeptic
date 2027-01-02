@@ -3,6 +3,8 @@ the "too large" finding, and the no-excerpt notice (§8 cases 3, 6, 9; decision 
 
 import hashlib
 
+import pytest
+
 import memory_check
 from ledger_helpers import EngineWorld, ev, ew, prompt_files  # noqa: F401 - fixture
 from ledger_sched import Scheduler
@@ -390,6 +392,19 @@ def test_no_excerpt_notice_wording():  # decision G, verbatim for approval
         "Do not report anything that depends on the conversation (claims unsupported by it, or overclaims judged "
         "against it). Still check each file's own content and its consistency with the sibling memories."
     )
+
+
+def test_system_prompt_explains_no_excerpt_notice():  # decision G, PR 5: wording for approval
+    assert memory_check.SYSTEM_PROMPT.count("NO CONVERSATION AVAILABLE") == 1
+    assert "entire RECENT CONVERSATION section" in memory_check.SYSTEM_PROMPT
+    assert NO_EXCERPT_NOTICE.startswith("NO CONVERSATION AVAILABLE")
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_no_real_excerpt_equals_the_notice(role):  # every excerpt line starts with its speaker's label
+    rec = {"type": role, "message": {"content": [{"type": "text", "text": NO_EXCERPT_NOTICE}]}}
+    text = memory_check.conversation_text([rec], 30_000)
+    assert text != NO_EXCERPT_NOTICE and text.endswith(NO_EXCERPT_NOTICE)
 
 
 def test_no_excerpt_file_still_gets_index_findings(ew):  # decision G: index checks still apply
