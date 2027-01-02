@@ -146,6 +146,38 @@ def test_failing_file_gets_its_own_call_after_the_others(ew):  # review S1
     assert ew.entry("f1.md").judged and ew.entry("f2.md").judged and ew.entry("f0.md").fails == 2
 
 
+def test_a_new_version_of_a_failing_file_is_batched_again(ew):  # review S1 (verifier V6, S1-hash)
+    ew.runner.unusable_for("f0.md")
+    ew.write_tool_many("s1", 3)
+    ew.stop("s1")
+    assert [ew.entry(f"f{i}.md").fails for i in range(3)] == [1, 0, 0]
+    ew.runner.unusable.clear()
+    ew.write_tool("s1", "f0.md")  # a new version: its failures were for the old one
+    calls = ew.runner.calls
+    ew.stop("s1")
+    files = [[Path(p).name for p in prompt_files(pr)] for pr in ew.runner.prompts[calls:]]
+    assert files == [["f0.md", "f1.md", "f2.md"]]
+
+
+def test_failing_file_claimed_after_polling_gets_its_own_call(ew):  # review S1 (verifier V6, S1-poll)
+    ew.runner.unusable_for("f0.md")
+    ew.write_tool_many("s1", 2)
+    ew.stop("s1")  # the pair fails, then f0 alone; both stay owed
+    assert [ew.entry(f"f{i}.md").fails for i in range(2)] == [1, 0]
+
+    def claim(led):
+        """Another check holds both for 10 s."""
+        for i in range(2):
+            n = f"f{i}.md"
+            led.files[n].claim = memory_check.Claim(sha(ew.path(n)), "n", 999, "s9", "main", ew.now() + 10.0)
+
+    memory_check.update_ledger(ew.state, ew.mem, claim, ew.rt)
+    calls = ew.runner.calls
+    ew.stop("s1")  # polls, then claims both when the claims expire
+    files = [[Path(p).name for p in prompt_files(pr)] for pr in ew.runner.prompts[calls:]]
+    assert files == [["f1.md"], ["f0.md"]]
+
+
 def test_dead_cli_reaches_every_file_in_turn(ew):  # review S1: not only the first file
     ew.runner.fail_always()
     ew.write_tool_many("s1", 3)
