@@ -264,6 +264,7 @@ class ScriptedRunner:
         self.exc: BaseException | None = None
         self.raw: str | None = None
         self.hook: Callable[[], None] | None = None
+        self.unusable: set[str] = set()
 
     @property
     def calls(self) -> int:
@@ -278,6 +279,18 @@ class ScriptedRunner:
         """The prompts that audited a file named ``name``."""
         return [p for p in self.prompts if any(Path(f).name == name for f in prompt_files(p))]
 
+    def on_call(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` at the start of every later call (e.g. to edit a file mid-audit)."""
+        self.hook = fn
+
+    def fail_always(self, exc: BaseException | None = None) -> None:
+        """Make every later call raise ``exc`` (a RuntimeError by default)."""
+        self.exc = exc if exc is not None else RuntimeError("claude died")
+
+    def unusable_for(self, name: str) -> None:
+        """Reply with unusable text whenever a file named ``name`` is in the call."""
+        self.unusable.add(name)
+
     def __call__(self, prompt: str, cwd: Path, timeout: float) -> str:
         """Record the call, then reply (or raise) as scripted."""
         self.prompts.append(prompt)
@@ -288,6 +301,8 @@ class ScriptedRunner:
             raise self.exc
         if self.raw is not None:
             return self.raw
+        if any(Path(p).name in self.unusable for p in prompt_files(prompt)):
+            return "Sorry, I could not do that."
         found = [{**f, "file": path} for path in prompt_files(prompt) for f in self.issues.get(Path(path).name, [])]
         return json.dumps({"issues": found})
 
@@ -477,9 +492,21 @@ class EngineWorld:
         self.tool(session, "Bash", {"command": f"ls {self.mem}"})
 
     def prompt(self, session: str, kind: str = "human", text: str = "next please") -> None:
-        """A new user prompt of origin ``kind`` (``human``, ``coordinator``, ``peer``)."""
+        """A new user record of origin ``kind``, shaped as Claude Code writes it.
+
+        ``human``: a typed prompt. ``coordinator`` and ``peer``: ``isMeta: true``, as in
+        real transcripts; a ``peer`` message carries ``origin.msg_id``. ``handback``: a
+        subagent's report coming back, a ``peer`` record with ``origin.handback``.
+        """
         self.tick()
-        self.append(session, {"type": "user", "message": {"content": text}, "origin": {"kind": kind}})
+        rec: dict[str, Any] = {"type": "user", "message": {"content": text}, "origin": {"kind": kind}}
+        if kind == "peer":
+            rec["origin"]["msg_id"] = f"m{self.counter}"
+        elif kind == "handback":
+            rec["origin"] = {"kind": "peer", "handback": {"agent_id": f"a{self.counter}"}}
+        if kind != "human":
+            rec["isMeta"] = True
+        self.append(session, rec)
 
     def notification(self, session: str) -> None:
         """A task-notification user record (how the hook's own wake-up arrives)."""

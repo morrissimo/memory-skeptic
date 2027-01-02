@@ -19,7 +19,7 @@ from memory_check import (
     save_state,
 )
 
-OUTCOMES = ("clean", "left:", "stored:", "no time", "error:", "killed:", "session corrupt")
+OUTCOMES = ("clean", "left:", "issues:", "cap:", "delivered:none", "no time", "error:", "killed:", "session corrupt")
 
 
 def sha(p) -> str:
@@ -57,15 +57,15 @@ def test_subagent_stop_ignores_switch_until_pr5(ew):
     assert r.code == 0 and ledger_files(ew) == [] and ew.runner.calls == 1  # the v0.3.0 path ran
 
 
-def test_switch_on_stores_and_never_exits_2(ew):
+def test_switch_on_stores_and_delivers(ew):  # PR 4: the switched path wakes Claude
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     r = ew.stop("s1")
-    assert (r.code, r.out, r.err) == (0, "", "")
+    assert r.code == 2 and r.out == "" and r.err.startswith("memory check (round 1/")
     [f] = ew.entry("a.md").findings
-    assert f.delivery == "pending" and f.source == "haiku" and f.hash == sha(ew.path("a.md"))
+    assert f.delivery == "issued" and f.source == "haiku" and f.hash == sha(ew.path("a.md"))
     assert (f.owner_session, f.owner_agent) == ("s1", "main") and f.body["file"] == str(ew.path("a.md"))
-    assert ew.log() == ["start", "stored:1"]
+    assert ew.log() == ["start", "issues:1"]
 
 
 # ---- step 1 ----
@@ -173,7 +173,7 @@ def test_unseen_write_in_touched_folder_audited_no_excerpt(ew):  # decision B
     ew.unseen_write("s1", "b.md")
     ew.stop("s1")
     assert ew.entry("b.md").judged and ew.entry("b.md").judged.no_excerpt
-    assert "(none available)" in ew.runner.prompts_by_file("b.md")[0]
+    assert memory_check.NO_EXCERPT_NOTICE in ew.runner.prompts_by_file("b.md")[0]  # decision G (PR 4)
 
 
 def test_changed_file_in_untouched_home_logged_unclaimed_once(ew):  # decision E, §8 case 18
@@ -311,7 +311,9 @@ def test_internal_error_is_logged_and_never_blocks(ew, monkeypatch):
 def test_runner_error_releases_claims_and_leaves_files_owed(ew):
     ew.runner.exc = RuntimeError("claude died")
     ew.write_tool("s1", "a.md")
-    assert ew.stop("s1").code == 0 and ew.log()[-1] == "error:RuntimeError"
+    h8 = hash8(sha(ew.path("a.md")))
+    # PR 4: a failed call is per file (fail:<hash8>:<type>), and the check still ends normally.
+    assert ew.stop("s1").code == 0 and ew.log()[-2:] == [f"fail:{h8}:RuntimeError", "left:1"]
     assert ew.entry("a.md").judged is None and ew.entry("a.md").claim is None
     ew.runner.exc = None
     ew.stop("s1")
@@ -322,7 +324,9 @@ def test_unparseable_reply_not_judged(ew):
     ew.runner.raw = "I think it is fine"
     ew.write_tool("s1", "a.md")
     ew.stop("s1")
-    assert ew.entry("a.md").judged is None and ew.entry("a.md").claim is None and ew.log()[-1] == "error:unparseable"
+    h8 = hash8(sha(ew.path("a.md")))
+    assert ew.entry("a.md").judged is None and ew.entry("a.md").claim is None
+    assert ew.log()[-2:] == [f"unparseable:{h8}", "left:1"]  # PR 4 log vocabulary
 
 
 def test_index_findings_stored_with_haiku_findings(ew):
@@ -330,8 +334,8 @@ def test_index_findings_stored_with_haiku_findings(ew):
     ew.write_tool("s1", "zz.md")  # not in MEMORY.md
     ew.stop("s1")
     fs = ew.entry("zz.md").findings
-    assert sorted(f.source for f in fs) == ["haiku", "index"] and ew.log()[-1] == "stored:2"
-    assert all(f.delivery == "pending" for f in fs)
+    assert sorted(f.source for f in fs) == ["haiku", "index"] and ew.log()[-1] == "issues:2"
+    assert all(f.delivery == "issued" for f in fs)
 
 
 def test_findings_of_an_older_version_dropped_when_file_changes(ew):
@@ -354,17 +358,15 @@ def test_deleted_file_entry_dropped_and_logged(ew):
     assert "a.md" not in ew.ledger().files and f"gone:{ew.mem}/a.md {hash8(h)}" in ew.log()
 
 
-def test_one_batch_per_excerpt_group_rest_owed(ew):
+def test_each_excerpt_group_gets_its_own_call_in_one_stop(ew):  # PR 4: the batch loop
     ew.write_tool("s1", "c.md")
     ew.stop("s1")  # past first sight, so the unseen write below is owed, not baselined
     ew.write_tool("s1", "a.md")
     ew.unseen_write(None, "b.md")  # no excerpt: a different group
     ew.stop("s1")
-    assert ew.runner.calls == 2 and ew.entry("a.md").judged and ew.entry("b.md").judged is None
-    assert f"owed:{hash8(sha(ew.path('b.md')))}" in ew.log() and ew.entry("b.md").claim is None
-    assert ew.log()[-1] == "left:1"  # the outcome says work is left (review N2)
-    ew.stop("s1")
-    assert ew.entry("b.md").judged and ew.entry("b.md").judged.no_excerpt
+    assert ew.runner.calls == 3 and ew.entry("a.md").judged and not ew.entry("a.md").judged.no_excerpt
+    assert ew.entry("b.md").judged and ew.entry("b.md").judged.no_excerpt and ew.entry("b.md").claim is None
+    assert ew.log()[-1] == "clean" and not any(line.startswith("owed:") for line in ew.log())
 
 
 def test_oversized_file_cut_and_marked_partial(ew):
@@ -374,14 +376,13 @@ def test_oversized_file_cut_and_marked_partial(ew):
     assert "[truncated: only the first 10000 characters" in ew.runner.prompts[0]
 
 
-def test_files_over_the_total_budget_left_owed(ew):
+def test_files_over_the_total_budget_go_to_a_later_batch(ew):  # PR 4: the batch loop
     ew.write_tool_many("s1", 4, size=9_000)
     ew.stop("s1")
     judged = sorted(n for n, e in ew.ledger().files.items() if e.judged)
-    assert judged == ["f0.md", "f1.md", "f2.md"] and not any(e.judged.partial for e in ew.ledger().files.values() if e.judged)
-    assert f"owed:{hash8(sha(ew.path('f3.md')))}" in ew.log()
-    ew.stop("s1")
-    assert all(ew.entry(f"f{i}.md").judged for i in range(4))
+    assert judged == ["f0.md", "f1.md", "f2.md", "f3.md"] and ew.runner.calls == 2
+    assert not any(e.judged.partial for e in ew.ledger().files.values() if e.judged)
+    assert not any(line.startswith("owed:") for line in ew.log())
 
 
 def test_no_time_left_releases_and_logs(ew):
@@ -485,21 +486,22 @@ def test_extra_memory_dir_is_covered(ew, tmp_path):
     assert ew.entry("n.md", folder=extra.resolve()).judged
 
 
-def test_findings_never_reach_stdout_or_stderr_in_this_pr(ew):
+def test_findings_go_to_stderr_once_never_stdout(ew):  # PR 4: a Stop wake-up is stderr + exit 2
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     r = ew.stop("s1")
     r2 = ew.stop("s1")
-    assert (r.out, r.err, r2.out, r2.err) == ("", "", "", "")
+    assert r.code == 2 and r.out == "" and "[overclaim]" in r.err
+    assert (r2.code, r2.out, r2.err) == (0, "", "")
 
 
-def test_pending_findings_keep_later_stops_busy_until_delivery_exists(ew):
-    # Documented PR 3 behaviour: `deliverable` is work, so the next Stop is not a no-op.
+def test_delivered_findings_leave_later_stops_silent(ew):
+    # PR 3 kept pending findings as work for every Stop; delivered ones are not work.
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     ew.stop("s1")
     ew.stop("s1")
-    assert ew.log() == ["start", "stored:1", "start", "clean"] and ew.runner.calls == 1
+    assert ew.log() == ["start", "issues:1"] and ew.runner.calls == 1
 
 
 def test_state_files_owner_only(ew):

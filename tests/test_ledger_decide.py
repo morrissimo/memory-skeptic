@@ -2,6 +2,8 @@
 
 import pytest
 
+import memory_check
+
 from ledger_helpers import df, dinput, finding, ledger_with, view
 from memory_check import (
     Decision,
@@ -91,15 +93,27 @@ def test_deliverable_needs_matching_agent_and_pending():
         finding("k2", "h1", delivery="issued"),
         finding("k3", "h1", delivery="unresolved"),
     ])
-    assert decide(dinput(view("touched", [df("a.md", "h1")], led))).deliverable == []
-    assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag1")).deliverable == [("/m", "a.md", "k1")]
+    # At the wake cap (PR 4: below it, ``unresolved`` is deliverable again; see test_ledger_delivery).
+    capped = {"wakes": memory_check.MAX_ROUNDS}
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), **capped)).deliverable == []
+    assert decide(dinput(view("touched", [df("a.md", "h1")], led), agent="ag1", **capped)).deliverable == [
+        ("/m", "a.md", "k1")
+    ]
 
 
-@pytest.mark.parametrize("delivery", ["pending", "issued", "unresolved"])
-def test_every_delivery_state_goes_stale_when_hash_moves(delivery):
+@pytest.mark.parametrize("delivery", ["pending", "unresolved"])
+def test_every_undelivered_state_goes_stale_when_hash_moves(delivery):
     led = ledger_with("a.md", "judged", "h1", findings=[finding("k1", "h1", delivery=delivery)])
     d = decide(dinput(view("touched", [df("a.md", "h2")], led), session="other"))
     assert d.stale_findings == [("/m", "a.md", "k1")]
+
+
+def test_shown_findings_of_the_judged_version_are_kept_until_replaced():  # PR 4 review S2
+    # They are the next audit's PREVIOUS FINDINGS; record_judged replaces them.
+    led = ledger_with("a.md", "judged", "h1", findings=[finding("k1", "h1", delivery="issued"),
+                                                         finding("k0", "h0", delivery="issued")])
+    d = decide(dinput(view("touched", [df("a.md", "h2")], led), session="other"))
+    assert d.stale_findings == [("/m", "a.md", "k0")]  # a shown finding on another version still drops
 
 
 def test_pending_findings_make_decision_not_noop():

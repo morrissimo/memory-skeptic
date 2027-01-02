@@ -17,7 +17,8 @@ import json
 import os
 import random
 import threading
-from collections import defaultdict
+import subprocess
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -97,6 +98,9 @@ class Computed:
     name: str
     hash: str
     at: float
+    # Index of the judgment that produced it in ``World.judgments`` (-1: unknown, order by
+    # ``at``). Two judgments can share a world time; the index orders them.
+    seq: int = -1
 
 
 class Driver(Protocol):
@@ -150,6 +154,23 @@ class World:
     violations: list[str] = field(default_factory=list)
     # Human-readable trace, free of absolute paths so that it is the same for a seed anywhere.
     events: list[str] = field(default_factory=list)
+    # -- filled by the events and HookDriver for I2, G5 and G10 (PR 4) --
+    # session -> wake-reset prompts in its transcript (the first "hello" included).
+    resets: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    # Finding keys issued by a check that was then SIGKILLed before writing the reason (hole 2).
+    lost: list[str] = field(default_factory=list)
+    # Finding keys dropped because the index check no longer raises them (§3 step 6).
+    retest_dropped: list[str] = field(default_factory=list)
+    # One (session, SessionRec.resets when the wake was taken) per wake-up delivered.
+    wakeups: list[tuple[str, int]] = field(default_factory=list)
+    # One (session, reset prompts in its transcript when the wake was taken) per wake-up
+    # delivered: G5 by the world's own count, not the hook's (review S3).
+    wakeups_by_prompt: list[tuple[str, int]] = field(default_factory=list)
+    # session -> SIGKILLs of its checks; (session, fake-mono seconds) per check that returned.
+    sigkills: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    durations: list[tuple[str, float]] = field(default_factory=list)
+    # (session, outcome) for every log line.
+    session_log: list[tuple[str, str]] = field(default_factory=list)
 
     @classmethod
     def create(cls, root: Path, driver: Driver, first_sight: bool = False,
@@ -180,6 +201,7 @@ class World:
         w.last_written = None
         for s in w.session_ids:
             w.append_record(s, {"type": "user", "message": {"content": "hello"}, "origin": {"kind": "human"}})
+            w.resets[s] += 1
             w.first_ts[s] = w.now
             if s in home_touched:
                 w.touch_folder(s, w.home(s))
@@ -461,6 +483,30 @@ def ev_stop(world: World, rng: random.Random) -> None:
     do_stop(world, rng.choice(world.session_ids))
 
 
+def _prompt_event(kind: str) -> Callable[[World, random.Random], None]:
+    """A new prompt of origin ``kind`` in a random session's transcript (a wake reset, decision C)."""
+
+    def run(world: World, rng: random.Random) -> None:
+        session = rng.choice(world.session_ids)
+        rec: dict = {"type": "user", "message": {"content": "next please"}, "origin": {"kind": kind}}
+        if kind != "human":
+            rec["isMeta"] = True  # as Claude Code writes coordinator and peer records
+        world.append_record(session, rec)
+        world.resets[session] += 1
+        world.events.append(f"prompt_{kind} {session}")
+
+    run.__doc__ = f"A {kind} prompt."
+    return run
+
+
+def ev_notification(world: World, rng: random.Random) -> None:
+    """A task-notification record (how the hook's own wake-up returns): never a reset."""
+    session = rng.choice(world.session_ids)
+    world.append_record(session, {"type": "user", "message": {"content": "<task-notification>done</task-notification>"},
+                                  "origin": {"kind": "task-notification"}})
+    world.events.append(f"notification {session}")
+
+
 def _driver_event(kind: str) -> Callable[[World, random.Random], None]:
     """An event only an asynchronous driver acts on (``HookDriver.event``); a no-op otherwise."""
 
@@ -486,6 +532,11 @@ EVENT_KINDS: dict[str, Callable[[World, random.Random], None]] = {
     "step": _driver_event("step"),
     "runner_return": _driver_event("runner_return"),
     "runner_fail": _driver_event("runner_fail"),
+    "sigterm": _driver_event("sigterm"),
+    "sigkill": _driver_event("sigkill"),
+    "prompt_human": _prompt_event("human"),
+    "prompt_coordinator": _prompt_event("coordinator"),
+    "notification": ev_notification,
 }
 
 
@@ -671,9 +722,11 @@ def inv_i1_prime(o: Observed) -> list[str]:
 
 
 def inv_i2(o: Observed) -> list[str]:
-    """I2 (delivery), PR 1 form: every finding computed is delivered at most once, and one
-    never delivered is stored ``pending``/``unresolved``, or its version is not current,
-    or that version was judged again later (a revert re-audit superseded it).
+    """I2 (delivery): every finding computed is delivered at most once, and one never
+    delivered is stored ``pending``/``unresolved``, or its version is not current, or that
+    version was judged again later (a revert re-audit superseded it). Two accepted losses
+    (PR 4): a finding issued by a check SIGKILLed before it wrote the reason (spec §5,
+    hole 2), and a stored index finding dropped because the index check no longer raises it.
     """
     out = []
     for c in o.world.computed:
@@ -682,14 +735,17 @@ def inv_i2(o: Observed) -> list[str]:
             out.append(f"I2 finding {c.key} delivered {n} times")
         if n:
             continue
+        if c.key in o.world.lost or c.key in o.world.retest_dropped:
+            continue
         if o.world.current.get((c.folder, c.name)) != c.hash:
             continue
         ledger = o.ledgers.get(c.folder)
         e = ledger.files.get(c.name) if ledger else None
         if e and any(f.key == c.key and f.delivery in ("pending", "unresolved") for f in e.findings):
             continue
-        if any(j.folder == c.folder and j.name == c.name and j.hash == c.hash and j.at > c.at
-               for j in o.world.judgments):
+        if any(j.folder == c.folder and j.name == c.name and j.hash == c.hash
+               and (i > c.seq if c.seq >= 0 else j.at > c.at)
+               for i, j in enumerate(o.world.judgments)):
             continue
         out.append(f"I2 finding {c.key} on current {o.world.short(c.folder)}/{c.name} {hash8(c.hash)} "
                    f"was never delivered and is no longer stored")
@@ -714,6 +770,7 @@ def inv_i3(o: Observed) -> list[str]:
         excerpt_redo_used = False
         for prev, nxt in zip(js, js[1:]):
             if any(prev.at < t <= nxt.at for t in writes):
+                excerpt_redo_used = False  # a new write: its no-excerpt verdict gets its own re-audit
                 continue  # written again in between: a revert
             if any(prev.at <= t <= nxt.at for t in losses):
                 excerpt_redo_used = False
@@ -738,12 +795,16 @@ def inv_g7(o: Observed) -> list[str]:
     return out
 
 
-def check_decision(world: World, session: str, agent: str, views: list[FolderView], d: Decision) -> list[str]:
+def check_decision(world: World, session: str, agent: str, views: list[FolderView], d: Decision,
+                   wakes: int = 0) -> list[str]:
     """Check ``deliverable`` and ``stale_findings`` against the world's current versions.
 
-    Independent of ``decide``: a finding is deliverable iff it is ``pending``, owned by
-    this (session, agent), and about the version now on disk; stale iff it is about a
-    version no longer on disk while the file still exists.
+    Independent of ``decide``: a finding is deliverable iff it is ``pending`` (or
+    ``unresolved`` while ``wakes`` is below ``MAX_ROUNDS``, Task 4.3), owned by this
+    (session, agent), and about the version now on disk; stale iff it is about a
+    version no longer on disk while the file still exists, except a shown (``issued``)
+    finding on the judged version, kept as PREVIOUS FINDINGS until a new verdict
+    replaces it (PR 4 review S2).
     """
     want_deliver, want_stale = set(), set()
     for v in views:
@@ -753,8 +814,11 @@ def check_decision(world: World, session: str, agent: str, views: list[FolderVie
                 continue
             for f in e.findings:
                 if f.hash != cur:
-                    want_stale.add((v.folder, name, f.key))
-                elif f.delivery == "pending" and (f.owner_session, f.owner_agent) == (session, agent):
+                    if not (f.delivery == "issued" and e.judged is not None and f.hash == e.judged.hash):
+                        want_stale.add((v.folder, name, f.key))
+                elif (f.owner_session, f.owner_agent) != (session, agent):
+                    continue
+                elif f.delivery == "pending" or (f.delivery == "unresolved" and wakes < memory_check.MAX_ROUNDS):
                     want_deliver.add((v.folder, name, f.key))
     out = []
     if set(d.deliverable) != want_deliver or len(d.deliverable) != len(want_deliver):
@@ -792,6 +856,54 @@ def inv_claims(o: Observed) -> list[str]:
     return out
 
 
+def inv_g5(o: Observed) -> list[str]:
+    """G5: at most ``MAX_ROUNDS`` wake-ups per session between resets.
+
+    Each wake-up is counted in the round it was taken from (``SessionRec.resets`` at the
+    time); rounds advance only on reset prompts actually in the transcript, so the
+    stored ``resets`` may never exceed the prompts the world appended.
+
+    Independently of the hook's own count, each wake-up is also counted against the
+    world's: the reset prompts in the transcript when it was taken. At most
+    ``MAX_ROUNDS`` wake-ups may follow any one prompt (review S3: a prompt typed while a
+    check is in Haiku must not give that round a sixth).
+    """
+    out = []
+    for (session, rnd), n in sorted(Counter(o.world.wakeups).items()):
+        if n > memory_check.MAX_ROUNDS:
+            out.append(f"G5 {session} woken {n} times in round {rnd}")
+    for (session, prompts), n in sorted(Counter(o.world.wakeups_by_prompt).items()):
+        if n > memory_check.MAX_ROUNDS:
+            out.append(f"G5 {session} woken {n} times after reset prompt {prompts}")
+    for session in o.world.session_ids:
+        data = load_state(memory_check.session_path(o.world.state_dir, session, None))
+        resets = memory_check.SessionRec.from_json(data).resets if data is not None else 0
+        if resets > o.world.resets[session]:
+            out.append(f"G5 {session} applied {resets} resets for {o.world.resets[session]} reset prompts")
+    return out
+
+
+FINAL_OUTCOMES = ("clean", "left:", "issues:", "cap:", "delivered:none", "no time")
+
+
+def inv_g10(o: Observed) -> list[str]:
+    """G10: every check that starts logs one outcome, unless killed; every check that
+    returns does so within the hook timeout (by the fake monotonic clock)."""
+    out = []
+    for session in o.world.session_ids:
+        lines = [x for s, x in o.world.session_log if s == session]
+        starts = lines.count("start")
+        final = sum(x.startswith(FINAL_OUTCOMES) for x in lines)
+        ended = sum(x.startswith(("killed:", "error:")) for x in lines)
+        if not final <= starts <= final + ended + o.world.sigkills[session]:
+            out.append(f"G10 {session}: {starts} starts, {final} outcomes, {ended} killed/error, "
+                       f"{o.world.sigkills[session]} SIGKILLs")
+    for session, secs in o.world.durations:
+        if secs > memory_check.DEFAULT_HOOK_TIMEOUT:
+            out.append(f"G10 {session}: a check ran {secs:.0f}s")
+    return out
+
+
 def inv_errors(o: Observed) -> list[str]:
     """No check failed other than by a scripted runner failure. Covers I4: a lock held at a
     checkpoint raises ``LockHeldAtCheckpoint``, which the hook logs as ``error:…``."""
@@ -801,9 +913,9 @@ def inv_errors(o: Observed) -> list[str]:
 
 INVARIANTS: dict[str, Invariant] = {
     "I1′": inv_i1_prime, "I2": inv_i2, "I3": inv_i3, "G7": inv_g7,
-    "I1": inv_i1, "claims": inv_claims, "errors": inv_errors,
+    "I1": inv_i1, "claims": inv_claims, "errors": inv_errors, "G5": inv_g5, "G10": inv_g10,
 }
-# Checked at quiescence. Later PRs add G5, G10 and claims here, and widen I1′/I2.
+# Checked at quiescence for the decide driver. HookDriver has its own list (with G5, G10).
 ENABLED: tuple[str, ...] = ("I1′", "I2", "I3", "G7")
 # Checked after every Stop as well.
 PER_STOP: tuple[str, ...] = ("I1′",)
@@ -888,15 +1000,19 @@ class HookDriver:
 
     A Stop runs a few checkpoints when it starts; later ``step``, ``runner_return`` and
     ``runner_fail`` events move workers on. The scripted runner parks at a ``"runner"``
-    checkpoint until an event releases it. Judgments are recorded by wrapping
-    ``commit_judged``: a verdict counts when its commit succeeds. At the end every worker
-    finishes, then every session Stops in rounds until a round audits nothing (later
-    Stops stand in for what PR 4's batch loop and polling will do within one Stop).
+    checkpoint until an event releases it, and times out like ``run_haiku`` if the fake
+    clock passed its timeout meanwhile. ``sigterm`` and ``sigkill`` events signal a live
+    worker (``Scheduler.term`` / ``.kill``). At the end every worker not killed finishes,
+    then every session Stops in rounds until a round audits nothing.
+
+    Spies (PR 4): ``commit_judged`` records judgments and the findings computed (I2);
+    ``deliver`` records each wake-up's findings and round (I2, G5), and each check's
+    state, so keys a SIGKILLed check issued but never showed count as lost (hole 2);
+    ``retest_index`` records index findings dropped before delivery.
     """
 
     per_stop_checks = False
-    # I2 (delivery) joins in PR 4, when the hook delivers stored findings.
-    invariants: tuple[str, ...] = ("I1′", "I1", "I3", "G7", "claims", "errors")
+    invariants: tuple[str, ...] = ("I1′", "I1", "I2", "I3", "G5", "G7", "G10", "claims", "errors")
     QUIESCE_ROUNDS = 8
 
     def __init__(self, root: Path) -> None:
@@ -911,15 +1027,19 @@ class HookDriver:
         self.max_in_flight = 0
         self.trace: list[str] = []
         self.log_seen: list[str] = []
+        # worker name -> its check's state, captured when it reaches delivery
+        self.states: dict[str, memory_check.CheckState] = {}
 
     # -- lifecycle --
 
     def begin(self, world: World, seed: int) -> None:
-        """Install the scheduler and the commit spy for this seed."""
+        """Install the scheduler and the spies for this seed."""
         self.world = world
         self.sched = Scheduler(seed, WorldClock(world)).__enter__()
-        self._real_commit = memory_check.commit_judged
+        self._real = {n: getattr(memory_check, n) for n in ("commit_judged", "deliver", "retest_index")}
         memory_check.commit_judged = self._commit
+        memory_check.deliver = self._deliver
+        memory_check.retest_index = self._retest
         self.env = {
             "CC_MEMORY_CHECK_PROJECTS_ROOT": str(world.projects_root),
             "CC_MEMORY_CHECK_STATE_DIR": str(world.state_dir),
@@ -928,37 +1048,75 @@ class HookDriver:
         }
 
     def end(self, world: World) -> None:
-        """Restore ``commit_judged``, end leftover workers, and collect the log."""
-        memory_check.commit_judged = self._real_commit
+        """Restore the spies, end leftover workers, and collect the log."""
+        for n, fn in getattr(self, "_real", {}).items():
+            setattr(memory_check, n, fn)
         if self.sched is not None:
             self.sched.__exit__(None, None, None)
         log_file = world.state_dir / "memory_check.log"
         lines = log_file.read_text().splitlines() if log_file.exists() else []
         world.log_lines[:] = [ln.split("\t", 3)[3] for ln in lines]
+        world.session_log[:] = [(ln.split("\t", 3)[1], ln.split("\t", 3)[3]) for ln in lines]
         self.trace, self.log_seen = list(world.events), list(world.log_lines)
 
     # -- the system under test --
 
+    def _worker(self):
+        """The scheduler worker running on this thread, if any."""
+        assert self.sched is not None
+        return self.sched._by_thread.get(threading.get_ident())
+
     def _commit(self, entry: FileEntry, nonce: str, disk: DiskFile, at: float, no_excerpt: bool, partial: bool,
                 findings: list[StoredFinding]) -> bool:
-        """``commit_judged``, noting each successful commit as a judgment in the world."""
+        """``commit_judged``, noting each successful commit as a judgment, and its findings as computed."""
         c = entry.claim
-        ok = self._real_commit(entry, nonce, disk, at, no_excerpt, partial, findings)
+        ok = self._real["commit_judged"](entry, nonce, disk, at, no_excerpt, partial, findings)
         if ok and c is not None and self.world is not None and disk.hash is not None:
             w = self.world
             folder = next((f for f in w.folders() if any(a.hash == disk.hash for a in w.history[(f, disk.name)])), "?")
             w.note_judged(c.session, c.agent, folder, disk.name, disk.hash, no_excerpt)
+            for f in findings:
+                w.computed.append(Computed(f.key, c.session, folder, disk.name, disk.hash, w.now,
+                                           seq=len(w.judgments) - 1))
+        return ok
+
+    def _deliver(self, ctx: memory_check.CheckContext, candidates: list[tuple[str, str, str]]) -> int:
+        """``deliver``, recording what reached Claude (the reason written) and in which round."""
+        w = self._worker()
+        if w is not None:
+            self.states[w.name] = ctx.state
+        # deliver has no checkpoint before it takes the wake, so no event (no prompt) can
+        # land in between: this is the prompt count when the wake is taken.
+        prompts = self.world.resets[ctx.session_id] if self.world is not None else 0
+        code = self._real["deliver"](ctx, candidates)
+        st = ctx.state
+        if st.reason_written and self.world is not None:
+            self.world.delivered += [key for _, _, key in st.issued]
+            self.world.wakeups.append((ctx.session_id, st.wake_resets))
+            self.world.wakeups_by_prompt.append((ctx.session_id, prompts))
+        return code
+
+    def _retest(self, f: StoredFinding, path: Path) -> bool:
+        """``retest_index``, recording the findings it drops."""
+        ok = self._real["retest_index"](f, path)
+        if not ok and self.world is not None:
+            self.world.retest_dropped.append(f.key)
         return ok
 
     def runner(self, prompt: str, cwd: Path, timeout: float) -> str:
         """The scripted runner: park until released, then fail if told to, else reply.
 
-        About a third of files get one finding, chosen by the scheduler's seeded RNG.
+        Like ``run_haiku``, it raises ``TimeoutExpired`` if more than ``timeout`` seconds
+        passed on the (shared, fake) clock while it was parked. About a third of files get
+        one finding, chosen by the scheduler's seeded RNG.
         """
         assert self.sched is not None
         self.calls += 1
-        w = self.sched._by_thread.get(threading.get_ident())
+        w = self._worker()
+        started = self.sched.clock.mono()
         memory_check._checkpoint("runner")
+        if self.sched.clock.mono() - started > timeout:
+            raise subprocess.TimeoutExpired("claude", timeout)
         if w is not None and w.name in self.fail:
             self.fail.discard(w.name)
             raise ScriptedFailure()
@@ -981,8 +1139,11 @@ class HookDriver:
         now = world.now
 
         def run() -> int:
-            return memory_check.main(io.StringIO(json.dumps(hook_input)), io.StringIO(), self.env, now,
+            started = rt.mono()
+            code = memory_check.main(io.StringIO(json.dumps(hook_input)), io.StringIO(), self.env, now,
                                      self.runner, stderr=io.StringIO(), rt=rt)
+            world.durations.append((session, rt.mono() - started))
+            return code
 
         self.sched.spawn(name, run)
         self.max_in_flight = max(self.max_in_flight, len(self._in_flight()))
@@ -1004,9 +1165,26 @@ class HookDriver:
         return sorted(n for n, w in self.sched.workers.items() if w.runnable)
 
     def event(self, world: World, rng: random.Random, kind: str) -> None:
-        """``step``, ``runner_return``, ``runner_fail`` or ``second_session``."""
+        """``step``, ``runner_return``, ``runner_fail``, ``second_session``, ``sigterm`` or ``sigkill``."""
         assert self.sched is not None
         live = self._in_flight()
+        if kind in ("sigterm", "sigkill"):
+            if not live:
+                world.events.append(f"{kind} (none)")
+                return
+            name = rng.choice(live)
+            at = self.sched.workers[name].at
+            if kind == "sigterm":
+                self.sched.term(name)
+                world.events.append(f"sigterm {name} at {at} -> {self.sched.step(name)}")
+                return
+            self.sched.kill(name)
+            world.sigkills[name.split("#")[0]] += 1
+            st = self.states.get(name)
+            if st is not None and not st.reason_written:
+                world.lost += [key for _, _, key in st.issued]  # hole 2
+            world.events.append(f"sigkill {name} at {at}")
+            return
         if kind == "second_session":
             busy = {n.split("#")[0] for n in live}
             free = [s for s in world.session_ids if s not in busy]
