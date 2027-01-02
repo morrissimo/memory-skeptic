@@ -228,6 +228,8 @@ def test_sigterm_after_issued_before_reason_reverts_and_returns_wake_in_process(
 def test_stop_killed_after_reason_written_reverts_and_next_stop_delivers(ew, monkeypatch, exc):  # review B1
     # On a Stop the wake-up is stderr *and* exit 2; exit 0 shows nothing, so a check that
     # returns 0 must revert even after writing the reason, or the findings are lost.
+    # (A real hook ignores SIGTERM from the write on (V1); the Terminated case keeps
+    # the revert path covered for any Terminated raised there.)
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")
     real = memory_check._checkpoint
