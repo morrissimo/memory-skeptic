@@ -4209,8 +4209,12 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
     text = format_wake([f for _, _, f in issued], wake_no, ctx.agent_id is not None, ctx.name, omitted,
                        ctx.started_wall)
     if ctx.agent_id is not None:
-        # A subagent's wake-up: a block decision on stdout.
+        # A subagent's wake-up: a block decision on stdout, flushed at once, so that a kill
+        # after this line cannot lose it in the buffer (verifier F4). SIGTERM is ignored
+        # from here, as on the Stop path below.
+        _ignore_sigterm()
         ctx.stdout.write(json.dumps({"decision": "block", "reason": text}) + "\n")
+        ctx.stdout.flush()
         code = 0
     else:
         # From here the wake-up is committed: a SIGTERM that arrives later (even during

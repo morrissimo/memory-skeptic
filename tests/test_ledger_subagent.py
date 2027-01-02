@@ -1,6 +1,7 @@
 """Ledger engine, PR 5: subagents (spec §4 Design; §8 cases 20–22)."""
 
 import hashlib
+import io
 import json
 
 import pytest
@@ -297,3 +298,36 @@ def test_corrupt_subagent_record_still_hands_its_evidence_to_the_parent(ew):  # 
     assert ew.sub_stop("s1", "ag1").code == 0 and ew.log()[-1] == "session corrupt"
     ew.stop("s1")
     assert ew.entry("b.md", other).judged
+
+
+class FlushSpy(io.StringIO):
+    """A stdout that records what it held at each flush."""
+
+    def __init__(self) -> None:
+        """Start with no flushes."""
+        super().__init__()
+        self.flushed: list[str] = []
+
+    def flush(self) -> None:
+        """Record the text so far, then flush."""
+        self.flushed.append(self.getvalue())
+        super().flush()
+
+
+def test_subagent_block_is_flushed_before_the_check_ends(ew, monkeypatch):  # verifier F4 (hole 2)
+    ew.runner.issue("a.md")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    out = FlushSpy()
+    seen: list[list[str]] = []
+    real = memory_check._checkpoint
+
+    def at(name: str) -> None:
+        """Note what was flushed when the check reaches ``reason_written``."""
+        if name == "reason_written":
+            seen.append(list(out.flushed))
+        real(name)
+
+    monkeypatch.setattr(memory_check, "_checkpoint", at)
+    ew.sub_stop("s1", "ag1", out=out)
+    assert seen and seen[0] and '"decision": "block"' in seen[0][-1]

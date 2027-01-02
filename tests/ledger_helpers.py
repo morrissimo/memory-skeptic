@@ -566,17 +566,17 @@ class EngineWorld:
         return p
 
     def sub_stop(self, session: str, agent: str, subagents: str | None = None, agent_type: str = "general-purpose",
-                 rt: Runtime | None = None) -> Result:
+                 rt: Runtime | None = None, out: io.StringIO | None = None) -> Result:
         """Run one SubagentStop of ``agent``; ``subagents`` sets CC_MEMORY_CHECK_SUBAGENTS."""
         env = dict(self.env)
         if subagents is not None:
             env["CC_MEMORY_CHECK_SUBAGENTS"] = subagents
-        return self.stop(session, event="SubagentStop", agent=agent, env=env, rt=rt, agent_type=agent_type)
+        return self.stop(session, event="SubagentStop", agent=agent, env=env, rt=rt, agent_type=agent_type, out=out)
 
     def stop(self, session: str, event: str = "Stop", agent: str | None = None,
              env: dict[str, str] | None = None, rt: Runtime | None = None,
-             agent_type: str = "general-purpose") -> Result:
-        """Run the hook for one Stop (or SubagentStop) of ``session``."""
+             agent_type: str = "general-purpose", out: io.StringIO | None = None) -> Result:
+        """Run the hook for one Stop (or SubagentStop) of ``session``; ``out`` stands in for stdout."""
         self.tick()
         self.start(session)
         hook_input: dict[str, Any] = {"session_id": session, "transcript_path": str(self.transcript(session)),
@@ -584,7 +584,7 @@ class EngineWorld:
         if agent is not None:
             hook_input["agent_id"] = agent
             hook_input["agent_type"] = agent_type
-        out, err = io.StringIO(), io.StringIO()
+        out, err = out if out is not None else io.StringIO(), io.StringIO()
         code = memory_check.main(io.StringIO(json.dumps(hook_input)), out, env if env is not None else self.env,
                                  self.now(), self.runner, stderr=err, rt=rt if rt is not None else self.rt)
         return Result(code, out.getvalue(), err.getvalue())
