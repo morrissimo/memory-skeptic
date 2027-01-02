@@ -48,15 +48,6 @@ def test_switch_needs_the_exact_value(ew):
     assert ledger_files(ew) == []
 
 
-def test_subagent_stop_ignores_switch_until_pr5(ew):
-    ew.write_tool("s1", "a.md")
-    sub = ew.proj_dir / "s1" / "subagents" / "agent-ag1.jsonl"
-    sub.parent.mkdir(parents=True)
-    sub.write_text(ew.transcript("s1").read_text())
-    r = ew.stop("s1", event="SubagentStop", agent="ag1")
-    assert r.code == 0 and ledger_files(ew) == [] and ew.runner.calls == 1  # the v0.3.0 path ran
-
-
 def test_switch_on_stores_and_delivers(ew):  # PR 4: the switched path wakes Claude
     ew.runner.issue("a.md")
     ew.write_tool("s1", "a.md")

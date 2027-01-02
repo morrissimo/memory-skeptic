@@ -1771,6 +1771,8 @@ def decide(inp: DecideInput) -> Decision:
                     continue
             if view.role == "touched":
                 file_ev = tf.file_ev.get(name, []) if tf is not None else []
+                if inp.file_ev_only and not file_ev:
+                    continue  # a subagent audits only what it named; the parent owes the rest (§4)
                 # Only real folder-level hits choose an excerpt: another file's write record
                 # is no conversation about this file (decision B audits it without one).
                 folder_ev = tf.folder_ev if tf is not None else []
@@ -2921,6 +2923,16 @@ class CheckContext:
     scan_deadline: float | None = None
     # This check's own state (Task 4.4): claims, issued findings, wake taken.
     state: CheckState = field(default_factory=CheckState)
+    # The main session's transcript (``transcript_path``); for a Stop, ``transcript``. Its
+    # folder holds the home memory folder, for a subagent too (§3 "Which folders").
+    main_transcript: Path | None = None
+    # A SubagentStop with CC_MEMORY_CHECK_SUBAGENTS off: exempt, never audit (§4 "Off").
+    subagents_off: bool = False
+
+    @property
+    def home(self) -> Path:
+        """The session's home memory folder (unresolved)."""
+        return (self.main_transcript or self.transcript).parent / "memory"
 
 
 def apply_stale(entry: FileEntry, key: str) -> None:
@@ -3099,7 +3111,7 @@ def _late_reset(ctx: CheckContext) -> int | None:
     if the record or the transcript can't be read.
     """
     sess = _read_session(ctx)
-    if sess is None:
+    if sess is None or ctx.agent_id is not None:  # a subagent's wakes never reset (§4)
         return None
     try:
         scan = scan_delta(ctx.transcript, sess.offset, sess.anchor, _maybe_prompt)
@@ -3130,7 +3142,8 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
     decides nothing (the caller saves how far it got).
     """
     agent = ctx.agent_id or "main"
-    mf = memory_folders(ctx.projects_root, ctx.extra, ctx.transcript.parent / "memory")
+    sub = ctx.agent_id is not None
+    mf = memory_folders(ctx.projects_root, ctx.extra, ctx.home)
     wall = ctx.rt.wall()
     scan = scan_delta(ctx.transcript, offset, anchor, _keep_filter(mf))
     deadline = ctx.scan_deadline
@@ -3150,11 +3163,14 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
     first_ts = _min_ts(sess.first_ts, scan.first_ts)
     if first_ts is None:
         first_ts = _min_ts(*(_parse_ts(r) for r in scan.records))
-    reset_end = _reset_end(scan)
+    # A subagent never gets a prompt: its wakes never reset (§4 "Hand-off").
+    reset_end = None if sub else _reset_end(scan)
     if partial:
         return _Pass(mf, scan, new_ev, touched, added, first_ts, [], Decision(), [], partial=True,
                      reset_end=reset_end, read=(offset, anchor))
-    covered = [str(f) for f in (mf.home, mf.extra) if f is not None] + list(touched)
+    # A subagent covers only the folders it touched; the home role and the stat pass are
+    # the parent's (its touched set holds the subagent's folders too).
+    covered = ([] if sub else [str(f) for f in (mf.home, mf.extra) if f is not None]) + list(touched)
     ledgers: dict[str, Ledger | None] = {}
     corrupt: list[LedgerFile] = []
     for f in dict.fromkeys(covered):
@@ -3165,7 +3181,7 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
         except CorruptState:
             corrupt.append(LedgerFile(p, f, None))
     stat: list[str] = []
-    for lf in ledger_files(ctx.state_dir):
+    for lf in ledger_files(ctx.state_dir) if not sub else []:
         if any(lf.path == c.path for c in corrupt):
             continue
         if lf.ledger is None:
@@ -3173,7 +3189,7 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
         elif lf.key not in ledgers:
             ledgers[lf.key] = lf.ledger
             stat.append(lf.key)
-    roles = folder_roles(mf.home, mf.extra, touched.keys(), stat)
+    roles = folder_roles(*((None, None) if sub else (mf.home, mf.extra)), touched.keys(), stat)
     views = build_views(roles, ledgers)
     deferral_cache: dict[tuple[str, str, float], bool] = {}
 
@@ -3189,7 +3205,7 @@ def _lock_free_pass(ctx: CheckContext, sess: SessionRec, offset: int, anchor: st
     wakes = 0 if not scan.rescanned and _reset_is_new(sess, reset_end) else sess.wakes
     decision = decide(DecideInput(
         session=ctx.session_id, agent=agent, now=wall, folders=views, touched=touched, first_ts=first_ts,
-        wakes=wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid,
+        wakes=wakes, pid_exists=ctx.rt.pid_exists, writer_elsewhere=elsewhere, pid=ctx.rt.pid, file_ev_only=sub,
     ))
     return _Pass(mf, scan, new_ev, touched, added, first_ts, views, decision, corrupt, reset_end=reset_end,
                  read=(offset, anchor))
@@ -3256,6 +3272,8 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
                and not p.mf.under_root(v.folder) for v in p.views):
             p = _lock_free_pass(ctx, sess, 0, None)
             rescanning = p.partial
+    if ctx.agent_id is not None and p.touched:
+        merge_subagent_evidence(ctx, p.touched)
     if p.partial:
         # Out of step 1's time: keep what was read, and let the next Stop continue (S2).
         _save_position(ctx, p, force=True, rescanning=rescanning)
@@ -3300,6 +3318,13 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
         st.outcome += f" left:{st.owed_left}"  # delivered or stored, with versions still owed (review N4)
     _log(ctx, st.outcome)
     return code
+
+
+def merge_subagent_evidence(ctx: CheckContext, sub_touched: dict[str, TouchedFolder]) -> None:
+    """§4 "Always, on or off, first": merge a subagent's evidence into the (session, main)
+    record's ``touched``, so the parent's Stop covers every folder the subagent touched,
+    by any tool. The records keep the subagent's transcript and agent id."""
+    update_session(ctx.state_dir, ctx.session_id, None, lambda rec: merge_touched(rec.touched, sub_touched), ctx.rt)
 
 
 def _folders_with_work(p: _Pass) -> list[str]:
@@ -4259,6 +4284,23 @@ def deliver(ctx: CheckContext, candidates: list[tuple[str, str, str]]) -> int:
     return code
 
 
+SUBAGENTS_ENV = "CC_MEMORY_CHECK_SUBAGENTS"
+
+
+def subagents_enabled(env: Mapping[str, str]) -> bool:
+    """Whether a SubagentStop audits the subagent's writes (§4 "Flag"): off only for ``0`` or ``false``, any case."""
+    return env.get(SUBAGENTS_ENV, "").strip().lower() not in ("0", "false")
+
+
+def _touch_home(state_dir: Path, session_id: str, main_transcript: Path, rt: Runtime) -> None:
+    """Add the home folder to the (session, main) ``touched`` set, with folder-level evidence
+    at now from an untyped agent (§4 "Untyped or transcript-less agent")."""
+    home = _realpath(main_transcript.parent / "memory")
+    if home is not None:
+        new = {str(home): TouchedFolder(folder_ev=[Ev(str(main_transcript), rt.wall(), "untyped")])}
+        update_session(state_dir, session_id, None, lambda rec: merge_touched(rec.touched, new), rt)
+
+
 def main(
     stdin: TextIO,
     stdout: TextIO,
@@ -4311,11 +4353,19 @@ def main(
         if transcript is None:
             log(state_dir, now, session_id, agent_id, "no transcript")
             return 0
+        raw_main = hook_input.get("transcript_path")
+        main_transcript = Path(raw_main) if isinstance(raw_main, str) else transcript
         if not transcript.is_file():
             # e.g. a --no-session-persistence session: Stop fires, but no transcript is ever written.
+            if agent_id is not None and hook_input.get("agent_type") == "" and env.get(ENGINE_ENV) == "ledger":
+                # An untyped agent with no transcript (§4): whatever it wrote, the parent's
+                # Stop covers the home folder.
+                log(state_dir, now, session_id, agent_id, "transcript missing (untyped)")
+                _touch_home(state_dir, session_id, main_transcript, rt)
+                return 0
             log(state_dir, now, session_id, agent_id, "transcript missing")
             return 0
-        if env.get(ENGINE_ENV) == "ledger" and hook_input.get("hook_event_name") == "Stop":
+        if env.get(ENGINE_ENV) == "ledger":
             timeout = hook_timeout(env)
             ctx = CheckContext(
                 hook_input=hook_input, env=env, rt=rt, runner=runner, stdout=stdout, stderr=stderr, name=name,
@@ -4324,6 +4374,7 @@ def main(
                 holder=Holder(rt.pid, session_id, agent_id or "main", rt_started_wall + timeout),
                 deadline=rt_started + timeout - SAFETY_MARGIN, started_wall=rt_started_wall,
                 scan_deadline=rt_started + timeout * SCAN_BUDGET_SHARE,
+                main_transcript=main_transcript, subagents_off=agent_id is not None and not subagents_enabled(env),
             )
             return run_ledger_check(ctx)
         _, written, _ = scan_transcript(transcript, projects_root, CONVERSATION_BUDGET, memory_dir)
