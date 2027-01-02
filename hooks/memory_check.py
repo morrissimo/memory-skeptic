@@ -1704,10 +1704,43 @@ def settled_for(entry: FileEntry, disk: DiskFile, tf: TouchedFolder | None, firs
         ("baseline", entry.baseline, False),
         ("exempt", entry.exempt, False),
     ]
+
+    def others(evs: list[Ev], rec: VersionRec) -> list[Ev]:
+        """The evidence that may unbind ``rec``: an exemption is not undone by its own subagent's evidence."""
+        return [e for e in evs if e.agent != rec.agent] if isinstance(rec, ExemptRec) else evs
+
     return any(
-        rec is not None and rec.hash == disk.hash and record_binds(kind, rec, nx, file_ev, folder_ev, first_ts)
+        rec is not None and rec.hash == disk.hash
+        and record_binds(kind, rec, nx, others(file_ev, rec), others(folder_ev, rec), first_ts)
         for kind, rec, nx in recs
     )
+
+
+def exempt_eligible(entry: FileEntry | None, sub_file_ev: list[Ev], main_file_ev: list[Ev],
+                    main_folder_ev: list[Ev]) -> bool:
+    """§4 "Off": may a subagent's write be recorded ``exempt``? True only when all hold:
+
+    - the subagent has file-level evidence for the file (``sub_file_ev``);
+    - the file has no ``pending`` or ``unresolved`` findings;
+    - the main transcript has no evidence for it (file-level, or folder-level for its
+      folder) since its last settled record: the latest of ``judged.at``,
+      ``baseline.mtime − WRITE_LAG`` and ``exempt.mtime − WRITE_LAG``. (A baseline or
+      exemption can be taken after a main write landed, a little after that write's
+      record: rule (a) of ``record_binds`` allows the same lag.) With no record, any
+      main evidence at all.
+
+    So the flag never exempts a file the parent also edited (decision 6, N1).
+    """
+    if not sub_file_ev:
+        return False
+    if entry is not None and any(f.delivery in ("pending", "unresolved") for f in entry.findings):
+        return False
+    main = main_file_ev + main_folder_ev
+    refs = [] if entry is None else [r.at if isinstance(r, JudgedRec) else r.mtime - WRITE_LAG
+                                     for r in (entry.judged, entry.baseline, entry.exempt) if r is not None]
+    if not refs:
+        return not main
+    return not any(e.ts >= max(refs) for e in main)
 
 
 def choose_excerpt(file_ev: list[Ev], folder_ev: list[Ev], mtime: float) -> Ev | None:
@@ -2909,6 +2942,10 @@ class CheckState:
     touched: dict[str, TouchedFolder] = field(default_factory=dict)
     first_ts: float | None = None
     outcome: str | None = None
+    # A SubagentStop with the flag off: the main transcript's own evidence by folder, and
+    # how many versions it recorded ``exempt`` (§4 "Off").
+    main_ev: dict[str, TouchedFolder] = field(default_factory=dict)
+    exempted: int = 0
 
 
 @dataclass
@@ -3308,6 +3345,8 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     _checkpoint("scanned")
 
     # ---- step 2: record, in separate lock holds (ledgers, then the session) ----
+    if ctx.subagents_off and d.owed:
+        st.main_ev = _main_evidence(ctx, p.mf)
     lines: list[str] = []
     poll: list[OwedItem] = list(d.claimed_elsewhere)
     views = {v.folder: v for v in p.views}
@@ -3323,6 +3362,10 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
     _checkpoint("session_recorded")
     for line in lines:
         _log(ctx, line)
+    if ctx.subagents_off:
+        # No audit and no block; whatever was not exempted is the parent's (§4 "Off").
+        _log(ctx, f"subagent writes not checked: {st.exempted}")
+        return 0
 
     # ---- steps 3–5: audit in batches, re-claim changed files, poll others' claims ----
     st.touched, st.first_ts = p.touched, p.first_ts
@@ -3389,9 +3432,11 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
         now = ctx.rt.wall()
         for item in d.owed:
             # Before stale findings are dropped below: the prior version's findings are
-            # this audit's PREVIOUS FINDINGS.
+            # this audit's PREVIOUS FINDINGS, and (flag off) may bar an exemption.
             e = led.files.get(item.name)
-            if item.folder == folder and e is not None:
+            if item.folder == folder and ctx.subagents_off:
+                _exempt_if_eligible(ctx, st, led, item, tf)
+            elif item.folder == folder and e is not None:
                 st.previous.setdefault((folder, item.name), _prior_findings(e))
         for f, name, rec in d.baseline_new:
             if f == folder and name not in led.files:
@@ -3422,7 +3467,7 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
                 led.files.setdefault(name, FileEntry()).fails += 1
                 out.append(f"unreadable:{folder}/{name}")
         for item in d.owed:
-            if item.folder != folder:
+            if item.folder != folder or ctx.subagents_off:
                 continue
             o = claim_fresh(led, Path(folder), item.name, ctx.holder, now, ctx.rt.pid_exists, settled)
             if o.status == "claimed" and o.claim is not None and o.disk.hash is not None:
@@ -3440,6 +3485,36 @@ def _record_folder(ctx: CheckContext, st: CheckState, p: _Pass, view: FolderView
         return out
 
     return update_ledger(ctx.state_dir, Path(folder), fn, ctx.rt)
+
+
+def _exempt_if_eligible(ctx: CheckContext, st: CheckState, led: Ledger, item: OwedItem,
+                        tf: TouchedFolder | None) -> None:
+    """Under the ledger lock, flag off: record the version on disk ``exempt`` if
+    ``exempt_eligible``; otherwise leave it owed for the parent (§4 "Off")."""
+    disk = file_version(Path(item.folder) / item.name)
+    if disk.hash is None or disk.hash != item.hash:
+        return  # changed or unreadable since step 1: the parent's Stop sees it
+    main = str(ctx.main_transcript or ctx.transcript)
+    mtf = st.main_ev.get(item.folder, TouchedFolder())
+    e = led.files.get(item.name)
+    if exempt_eligible(e, tf.file_ev.get(item.name, []) if tf is not None else [],
+                       [x for x in mtf.file_ev.get(item.name, []) if x.transcript == main],
+                       [x for x in mtf.folder_level() if x.transcript == main]):
+        led.files.setdefault(item.name, FileEntry()).exempt = ExemptRec(
+            disk.hash, disk.mtime, disk.size, ctx.agent_id or "main")
+        st.exempted += 1
+
+
+def _main_evidence(ctx: CheckContext, mf: MemoryFolders) -> dict[str, TouchedFolder]:
+    """The main session's evidence, current (§4 "Off"): its record's ``touched`` plus what
+    the main transcript holds past that record's offset. Lock-free; raises what
+    ``load_state`` and ``scan_delta`` raise (the check then exempts nothing)."""
+    main = ctx.main_transcript or ctx.transcript
+    data = load_state(session_path(ctx.state_dir, ctx.session_id, None))
+    rec = SessionRec(ctx.session_id, "main") if data is None else SessionRec.from_json(data)
+    scan = scan_delta(main, rec.offset, rec.anchor, _keep_filter(mf))
+    merge_touched(rec.touched, evidence_from(scan.records, str(main), "main", mf, ctx.env, ctx.rt.wall()))
+    return rec.touched
 
 
 def _save_position(ctx: CheckContext, p: _Pass, force: bool = False, rescanning: bool = False) -> None:

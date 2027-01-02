@@ -3,6 +3,8 @@
 import hashlib
 import json
 
+import pytest
+
 import memory_check
 from ledger_helpers import ew  # noqa: F401 - fixture
 from ledger_sched import Scheduler
@@ -25,16 +27,19 @@ def sha(p) -> str:
 # ---- Task 5.1: evidence merge, untyped agents ----
 
 
-def test_f1a_subagent_bash_writes_home_parent_audits(ew):  # §8 case 20
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_f1a_subagent_bash_writes_home_parent_audits(ew, flag):  # §8 case 20
+    # A Bash form the matcher reads at folder level only: the subagent neither audits nor
+    # exempts it (flag on or off); the parent, which never touched its home folder, does.
     ew.start("s1")
-    ew.sub_bash("s1", "ag1", f"echo x >> {ew.mem}/a.md")
-    ew.sub_stop("s1", "ag1", subagents="0")
-    assert ew.session("s1").touched  # merged into (s1, main)
+    ew.sub_bash("s1", "ag1", f"python3 -c \"open('{ew.mem}/a.md','a').write('x')\"", write="a.md")
+    ew.sub_stop("s1", "ag1", subagents=flag)
+    assert str(ew.mem) in ew.session("s1").touched and ew.runner.calls == 0  # merged into (s1, main)
     ew.stop("s1")
     e = ew.entry("a.md")
     assert e.judged and e.judged.hash == sha(ew.path("a.md")) and not e.judged.no_excerpt
     # The excerpt came from the subagent's transcript.
-    assert "echo x >>" in ew.runner.prompts_by_file("a.md")[-1]
+    assert "USER: do the task" in ew.runner.prompts_by_file("a.md")[-1]
 
 
 def test_f1b_subagent_writes_non_home_folder_by_bash_and_mcp(ew):  # §8 case 20
@@ -44,7 +49,7 @@ def test_f1b_subagent_writes_non_home_folder_by_bash_and_mcp(ew):  # §8 case 20
     ew.start("s1")
     ew.sub_bash("s1", "ag1", f"python3 -c \"open('{other}/b.md','a').write('x')\"", write=other / "b.md")
     ew.sub_mcp("s1", "ag1", "c.md", folder=other)
-    ew.sub_stop("s1", "ag1", subagents="0")
+    ew.sub_stop("s1", "ag1")  # audits c.md (file-level); b.md is folder-level only
     ew.stop("s1")
     assert ew.entry("b.md", other).judged and ew.entry("c.md", other).judged
 
@@ -215,3 +220,68 @@ def test_flag_parsing():
     assert subagents_enabled({}) and subagents_enabled({"CC_MEMORY_CHECK_SUBAGENTS": "1"})
     for off in ("0", "false", "FALSE", " False "):
         assert not subagents_enabled({"CC_MEMORY_CHECK_SUBAGENTS": off})
+
+
+# ---- Task 5.3: subagent off: the exempt rule (§4 "Off", decision 6; §8 case 22) ----
+
+
+def test_subagent_only_write_exempt_and_logged(ew):
+    ew.start("s1")
+    p = ew.sub_write_tool("s1", "ag1", "a.md")
+    r = ew.sub_stop("s1", "ag1", subagents="0")
+    assert r.code == 0 and r.out == "" and ew.runner.calls == 0
+    e = ew.entry("a.md")
+    assert e.exempt and e.exempt.hash == sha(p) and e.exempt.agent == "ag1" and e.judged is None
+    assert ew.log()[-1] == "subagent writes not checked: 1"
+    assert ew.stop("s1").code == 0 and ew.runner.calls == 0  # the exemption binds the parent too
+    ew.sub_stop("s1", "ag1", subagents="1")
+    assert ew.runner.calls == 0  # and the subagent itself, once the flag is back on
+
+
+def test_subagent_write_after_parents_judged_write_is_exempt(ew):
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    ew.tick(1000)
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    ew.sub_stop("s1", "ag1", subagents="false")
+    assert ew.entry("a.md").exempt and ew.runner.calls == 1
+
+
+@pytest.mark.parametrize("parent_via", ["write", "bash"])
+def test_parent_also_edited_not_exempt_parent_audits(ew, parent_via):  # §8 case 22, F4
+    ew.write_tool("s1", "a.md")
+    ew.stop("s1")
+    ew.tick(1000)
+    if parent_via == "write":
+        ew.write_tool("s1", "a.md")
+    else:
+        ew.bash("s1", f"echo more >> {ew.mem}/a.md")
+    ew.tick(1000)
+    ew.sub_bash("s1", "ag1", f"echo x >> {ew.mem}/a.md")
+    ew.sub_stop("s1", "ag1", subagents="0")
+    assert ew.entry("a.md").exempt is None and ew.runner.calls == 1
+    ew.stop("s1")
+    assert ew.runner.calls == 2 and ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
+
+
+def test_file_with_pending_findings_not_exempt(ew):
+    for i in range(MAX_FINDINGS + 1):
+        ew.runner.issue("a.md", problem=f"problem {i}")
+    ew.start("s1")
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    block(ew.sub_stop("s1", "ag1"))  # one finding left pending
+    ew.sub_write_tool("s1", "ag1", "a.md")
+    ew.sub_stop("s1", "ag1", subagents="0")
+    assert ew.entry("a.md").exempt is None
+    ew.runner.issues.clear()
+    ew.stop("s1")
+    assert ew.entry("a.md").judged.hash == sha(ew.path("a.md"))
+
+
+def test_flag_off_still_merges_evidence_and_leaves_the_rest_to_the_parent(ew):
+    ew.start("s1")
+    ew.sub_bash("s1", "ag1", f"python3 -c \"open('{ew.mem}/c.md','a').write('x')\"", write="c.md")
+    ew.sub_stop("s1", "ag1", subagents="0")
+    assert ew.entry("c.md") is None or ew.entry("c.md").exempt is None
+    ew.stop("s1")
+    assert ew.entry("c.md").judged
