@@ -285,3 +285,15 @@ def test_flag_off_still_merges_evidence_and_leaves_the_rest_to_the_parent(ew):
     assert ew.entry("c.md") is None or ew.entry("c.md").exempt is None
     ew.stop("s1")
     assert ew.entry("c.md").judged
+
+
+def test_corrupt_subagent_record_still_hands_its_evidence_to_the_parent(ew):  # §4 "Always, first"; verifier F3
+    other = ew.projects / "other" / "memory"
+    other.mkdir(parents=True)
+    ew.write_file("MEMORY.md", "- [b.md](b.md)\n", folder=other, mtime=ew.now() - 9000)
+    ew.start("s1")
+    ew.sub_bash("s1", "ag1", f"python3 -c \"open('{other}/b.md','a').write('x')\"", write=other / "b.md")
+    memory_check.session_path(ew.state, "s1", "ag1").write_text("{not json")
+    assert ew.sub_stop("s1", "ag1").code == 0 and ew.log()[-1] == "session corrupt"
+    ew.stop("s1")
+    assert ew.entry("b.md", other).judged

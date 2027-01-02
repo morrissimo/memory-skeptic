@@ -3140,6 +3140,11 @@ def _ledger_check(ctx: CheckContext, st: CheckState) -> int:
         spath = session_path(ctx.state_dir, ctx.session_id, ctx.agent_id)
         _quarantine_state(ctx, spath, SessionRec.from_json)
         _log(ctx, "session corrupt")
+        if ctx.agent_id is not None:
+            # §4: the merge happens always, first. Scan the whole transcript for it.
+            p = _lock_free_pass(ctx, SessionRec(ctx.session_id, ctx.agent_id), 0, None)
+            if p.touched:
+                merge_subagent_evidence(ctx, p.touched)
         return 0
     p = _lock_free_pass(ctx, sess, sess.offset, sess.anchor)
     if p.corrupt:
